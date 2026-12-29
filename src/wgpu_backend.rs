@@ -166,6 +166,19 @@ pub struct SparseChromaFrame {
     pub v_entries: Vec<(u32, i32)>,
 }
 
+struct SubpelScratch {
+    width: u32,
+    height: u32,
+    stride: u32,
+    params_buf: wgpu::Buffer,
+    cur_buf: wgpu::Buffer,
+    ref_buf: wgpu::Buffer,
+    int_mv_buf: wgpu::Buffer,
+    out_mv_buf: wgpu::Buffer,
+    staging_buf: wgpu::Buffer,
+    bg: wgpu::BindGroup,
+}
+
 struct ChromaFullScratch {
     uv_w: u32,
     uv_h: u32,
@@ -243,6 +256,9 @@ pub struct WgpuContext {
     chroma_sparse_scratch: Option<ChromaSparseScratch>,
     chroma_full_pipeline: wgpu::ComputePipeline,
     chroma_full_scratch: Option<ChromaFullScratch>,
+    subpel_pipeline: wgpu::ComputePipeline,
+    subpel_bgl: wgpu::BindGroupLayout,
+    subpel_scratch: Option<SubpelScratch>,
     lf_2d_scratch: Option<Lf2dScratch>,
     me_scratch: Option<MeScratch>,
     tx_scratch: Option<TxScratch>,
@@ -596,6 +612,35 @@ impl WgpuContext {
                 cache: None,
             });
 
+        // Pass 2b: Bit-exact 8-tap sub-pixel ME (half-pel -> quarter-pel)
+        let subpel_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("subpel_me.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(crate::SUBPEL_ME_WGSL)),
+        });
+        let subpel_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("subpel bgl"),
+            entries: &[
+                bgl_entry(0, wgpu::BufferBindingType::Uniform),
+                bgl_entry(1, wgpu::BufferBindingType::Storage { read_only: true }),
+                bgl_entry(2, wgpu::BufferBindingType::Storage { read_only: true }),
+                bgl_entry(3, wgpu::BufferBindingType::Storage { read_only: true }),
+                bgl_entry(4, wgpu::BufferBindingType::Storage { read_only: false }),
+            ],
+        });
+        let subpel_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("subpel pl"),
+            bind_group_layouts: &[&subpel_bgl],
+            push_constant_ranges: &[],
+        });
+        let subpel_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("subpel pipeline"),
+            layout: Some(&subpel_pl),
+            module: &subpel_shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
         Ok(Self {
             adapter_name: info.name,
             backend: format!("{:?}", info.backend),
@@ -622,6 +667,9 @@ impl WgpuContext {
             chroma_sparse_scratch: None,
             chroma_full_pipeline,
             chroma_full_scratch: None,
+            subpel_pipeline,
+            subpel_bgl,
+            subpel_scratch: None,
             lf_2d_scratch: None,
             me_scratch: None,
             tx_scratch: None,
@@ -3307,5 +3355,177 @@ impl WgpuContext {
             u_entries,
             v_entries,
         })
+    }
+
+    /// Runs Pass 2b (`subpel_me.wgsl`, bit-exact VP9 8-tap half-pel -> quarter-pel refinement)
+    /// over an 8x8 integer MV grid and returns `(dy_q8, dx_q8, best_sad)` in `1/8`-pel units.
+    pub fn compute_subpel_me_grid(
+        &mut self,
+        cur_y: &[u8],
+        ref_y: &[u8],
+        width: u32,
+        height: u32,
+        stride: u32,
+        int_mvs: &[MvCandidate],
+    ) -> Result<Vec<MvCandidate>, GpuBackendError> {
+        validate_me_inputs(cur_y, ref_y, width, height, stride)?;
+        let blocks_x = width / 8;
+        let blocks_y = height / 8;
+        let total_blocks = blocks_x * blocks_y;
+        if int_mvs.len() < total_blocks as usize {
+            return Err(GpuBackendError::InvalidDimensions(format!(
+                "int_mvs too small: got {}, need {total_blocks}",
+                int_mvs.len()
+            )));
+        }
+
+        let need_alloc = !matches!(
+            &self.subpel_scratch,
+            Some(s) if s.width == width && s.height == height && s.stride == stride
+        );
+        let plane_bytes = ((stride as usize) * (height as usize)).div_ceil(4) as u64 * 4;
+        let mv_bytes_len = (total_blocks as u64) * 8;
+        if need_alloc {
+            let params_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("subpel params"),
+                size: 32,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let cur_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("subpel cur_y"),
+                size: plane_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let ref_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("subpel ref_y"),
+                size: plane_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let int_mv_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("subpel int_mv"),
+                size: mv_bytes_len,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let out_mv_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("subpel out_mv"),
+                size: mv_bytes_len,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let staging_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("subpel staging"),
+                size: mv_bytes_len,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("subpel bg"),
+                layout: &self.subpel_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: cur_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: ref_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: int_mv_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: out_mv_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            self.subpel_scratch = Some(SubpelScratch {
+                width,
+                height,
+                stride,
+                params_buf,
+                cur_buf,
+                ref_buf,
+                int_mv_buf,
+                out_mv_buf,
+                staging_buf,
+                bg,
+            });
+        }
+
+        let params: [u32; 8] = [width, height, stride, blocks_x, blocks_y, 0, 0, 0];
+        let mut int_mv_words = Vec::with_capacity(total_blocks as usize * 2);
+        for mv in &int_mvs[..total_blocks as usize] {
+            let packed = (u32::from(mv.dy as u16)) | (u32::from(mv.dx as u16) << 16);
+            int_mv_words.push(packed);
+            int_mv_words.push(mv.sad);
+        }
+
+        let s = self.subpel_scratch.as_ref().expect("subpel_scratch init");
+        self.queue
+            .write_buffer(&s.params_buf, 0, &u32_slice_to_le_bytes(&params));
+        self.queue.write_buffer(
+            &s.cur_buf,
+            0,
+            &u32_slice_to_le_bytes(&pack_bytes_u32(cur_y)),
+        );
+        self.queue.write_buffer(
+            &s.ref_buf,
+            0,
+            &u32_slice_to_le_bytes(&pack_bytes_u32(ref_y)),
+        );
+        self.queue
+            .write_buffer(&s.int_mv_buf, 0, &u32_slice_to_le_bytes(&int_mv_words));
+
+        let groups = total_blocks.div_ceil(64);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("subpel encoder"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("subpel pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.subpel_pipeline);
+            pass.set_bind_group(0, &s.bg, &[]);
+            pass.dispatch_workgroups(groups, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&s.out_mv_buf, 0, &s.staging_buf, 0, mv_bytes_len);
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = s.staging_buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        rx.recv()
+            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
+            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
+
+        let data = slice.get_mapped_range();
+        let mut out = Vec::with_capacity(total_blocks as usize);
+        for i in 0..total_blocks as usize {
+            let off = i * 8;
+            let packed =
+                u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]);
+            let sad =
+                u32::from_le_bytes([data[off + 4], data[off + 5], data[off + 6], data[off + 7]]);
+            out.push(MvCandidate::from_gpu_words(packed, sad));
+        }
+        drop(data);
+        s.staging_buf.unmap();
+        Ok(out)
     }
 }

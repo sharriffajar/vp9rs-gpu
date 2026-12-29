@@ -310,4 +310,31 @@ fn main() {
         "lf_apply_2d_1080p={lf2d_ms:.2}ms ({:.1} fps, vert+horiz single submit)",
         1000.0 / lf2d_ms
     );
+
+    // 9. Pass 2b 8-tap sub-pixel ME (half-pel -> quarter-pel) parity + 1080p timing
+    let cpu_subpel = vp9rs_gpu::cpu_reference_subpel_me_grid(&cur_p, &ref_p, pw, ph, pw, &gpu_mvs)
+        .expect("cpu subpel");
+    let gpu_subpel = ctx
+        .compute_subpel_me_grid(&cur_p, &ref_p, pw, ph, pw, &gpu_mvs)
+        .expect("gpu subpel");
+    assert_eq!(cpu_subpel, gpu_subpel, "Pass 2b subpel_me parity mismatch!");
+    println!("parity_pass2b_subpel_me=OK blocks={}", gpu_subpel.len());
+
+    let int_mvs_hd = ctx
+        .compute_me_grid(&cur_hd, &ref_hd, w, h, w, cfg)
+        .expect("int mvs hd");
+    let _ = ctx
+        .compute_subpel_me_grid(&cur_hd, &ref_hd, w, h, w, &int_mvs_hd)
+        .expect("subpel warmup");
+    let t_sp = Instant::now();
+    for _ in 0..iters {
+        let _ = ctx
+            .compute_subpel_me_grid(&cur_hd, &ref_hd, w, h, w, &int_mvs_hd)
+            .expect("subpel bench");
+    }
+    let sp_ms = t_sp.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+    println!(
+        "subpel_me_1080p={sp_ms:.2}ms ({:.1} fps, 8-tap half->quarter pel)",
+        1000.0 / sp_ms
+    );
 }

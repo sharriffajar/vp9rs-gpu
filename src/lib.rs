@@ -23,6 +23,9 @@ pub use vp9rs_core::backend::{
 /// Embedded WGSL source for Pass 2 (8x8 block SAD motion estimation).
 pub const ME_SAD_WGSL: &str = include_str!("../shaders/me_sad.wgsl");
 
+/// Embedded WGSL source for Pass 2b (bit-exact VP9 8-tap half-pel -> quarter-pel ME).
+pub const SUBPEL_ME_WGSL: &str = include_str!("../shaders/subpel_me.wgsl");
+
 /// Embedded WGSL source for Pass 4 (bit-exact 8x8 FDCT + quantize).
 pub const TX8X8_QUANT_WGSL: &str = include_str!("../shaders/tx8x8_quant.wgsl");
 
@@ -53,6 +56,54 @@ pub const LOOPFILTER_APPLY_WGSL: &str = include_str!("../shaders/loopfilter_appl
 
 /// Embedded WGSL source for Pass 5c (bit-exact vertical `filter8` deblocking pass).
 pub const LOOPFILTER_APPLY_VERT_WGSL: &str = include_str!("../shaders/loopfilter_apply_vert.wgsl");
+
+/// Exact CPU reference matching `shaders/subpel_me.wgsl` (`vp9rs_core::me::refine_subpel_8tap`).
+///
+/// Returns `(dy_q8, dx_q8, best_sad)` in `1/8`-pel units (always even / quarter-pel).
+pub fn cpu_reference_subpel_me_grid(
+    cur_y: &[u8],
+    ref_y: &[u8],
+    width: u32,
+    height: u32,
+    stride: u32,
+    int_mvs: &[MvCandidate],
+) -> Result<Vec<MvCandidate>, GpuBackendError> {
+    validate_me_inputs(cur_y, ref_y, width, height, stride)?;
+    let bx_count = (width / 8) as usize;
+    let by_count = (height / 8) as usize;
+    if int_mvs.len() < bx_count * by_count {
+        return Err(GpuBackendError::InvalidDimensions(format!(
+            "int_mvs too small: got {}, need {}",
+            int_mvs.len(),
+            bx_count * by_count
+        )));
+    }
+    let mut out = Vec::with_capacity(bx_count * by_count);
+    for by in 0..by_count {
+        for bx in 0..bx_count {
+            let mv = int_mvs[by * bx_count + bx];
+            let ((dy8, dx8), sad) = vp9rs_core::me::refine_subpel_8tap(
+                cur_y,
+                ref_y,
+                stride as usize,
+                width as usize,
+                height as usize,
+                bx * 8,
+                by * 8,
+                8,
+                8,
+                isize::from(mv.dy),
+                isize::from(mv.dx),
+            );
+            out.push(MvCandidate {
+                dy: dy8 as i16,
+                dx: dx8 as i16,
+                sad,
+            });
+        }
+    }
+    Ok(out)
+}
 
 /// Exact CPU reference matching `shaders/loopfilter_apply_vert.wgsl` (VP9 `filter8` vertical edges).
 pub fn cpu_reference_lf_apply_vert(

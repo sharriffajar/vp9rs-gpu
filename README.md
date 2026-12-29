@@ -20,11 +20,12 @@ Cross-platform, royalty-free VP9 encoder backend powered by **`wgpu` compute sha
 
 Verified on Google Colab `Tesla T4` (driver `580.82.07`, `wgpu 24`):
 
-- **9/9 bit-exact parity checks `OK`** against `vp9rs-core v0.2.1` (`me_sad.wgsl`, `tx8x8_quant.wgsl`, `idct8x8_add.wgsl`, `loopfilter_mask.wgsl`, `loopfilter_apply.wgsl`, `loopfilter_apply_vert.wgsl` 2D `vert->horiz`, fused VRAM-resident dense, fused VRAM ping-pong sparse, and full VRAM-resident `ME + res + FDCT + quant + sparse + IDCT recon`).
-- **Full fused VRAM-resident `1080p` (`ME + res + FDCT8x8 + quant + sparse + IDCT8x8 recon`):** **`3.79 ms/frame` (`264.2 fps`)**.
-- **Pass 5c full 2D `filter8` deblocking (`loopfilter_apply_vert.wgsl` -> `loopfilter_apply.wgsl`, single submit, `1080p`):** **`3.28 ms/frame` (`305.2 fps`)**, **`65,536/65,536`** pixels bit-exact.
-- **Pass 5b `loopfilter_apply.wgsl` horizontal `filter8` (`1080p`):** **`3.29 ms/frame` (`303.7 fps`)**, **`65,536/65,536`** pixels bit-exact.
-- **Chroma UV `960x540` (`tx8x8_quant.wgsl`):** **`1.94 ms/frame` (`516.2 fps`)**.
+- **10/10 bit-exact parity checks `OK`** against `vp9rs-core v0.2.1` (`me_sad.wgsl`, `subpel_me.wgsl`, `tx8x8_quant.wgsl`, `idct8x8_add.wgsl`, `loopfilter_mask.wgsl`, `loopfilter_apply.wgsl`, `loopfilter_apply_vert.wgsl` 2D `vert->horiz`, fused VRAM-resident dense, fused VRAM ping-pong sparse, and full VRAM-resident `ME + res + FDCT + quant + sparse + IDCT recon`).
+- **Pass 2b `subpel_me.wgsl` (8-tap `EIGHTTAP_REGULAR`, half-pel -> quarter-pel, `1080p`):** **`7.83 ms/frame` (`127.7 fps`)**, **`1,024/1,024`** blocks bit-exact vs `vp9rs_core::me::refine_subpel_8tap`.
+- **Full fused VRAM-resident `1080p` (`ME + res + FDCT8x8 + quant + sparse + IDCT8x8 recon`):** **`3.58 ms/frame` (`279.3 fps`)**.
+- **Pass 5c full 2D `filter8` deblocking (`loopfilter_apply_vert.wgsl` -> `loopfilter_apply.wgsl`, single submit, `1080p`):** **`3.08 ms/frame` (`324.5 fps`)**, **`65,536/65,536`** pixels bit-exact.
+- **Pass 5b `loopfilter_apply.wgsl` horizontal `filter8` (`1080p`):** **`3.01 ms/frame` (`332.0 fps`)**, **`65,536/65,536`** pixels bit-exact.
+- **Chroma UV `960x540` (`tx8x8_quant.wgsl`):** **`1.94 ms/frame` (`515.0 fps`)**.
 - **Real `1080p` footage (`rustren-showreel`, 60f, `q=96`, closed-loop Y+U+V `IDCT8x8` + GPU `adaptive_split` `64->32->16` + majority-vote `ZERO_MV` leaf MV + streaming `mux_webm_vp9_into`):**
   - GPU luma (`99.2%` zeros, `16,767 / 2,073,600`) + VRAM chroma U+V (`99.7%` zeros, `3,549 / 1,029,120`) + `AdapterScratch` & 1-thr CPU entropy **`22.64 ms/f`** -> WebM **`915,080 B`** (down **`-27.4%`** from `1,261,222 B`, just `+9.2%` vs CPU ref `837,890 B`).
   - **Quality (near-CPU parity!):** SSIM **`0.9815`** (`Y 0.9783 / U 0.9882 / V 0.9873`), PSNR **`35.05 dB`** (`Y 33.48 / U 46.32 / V 42.41`, `min 27.05 / max 48.81 dB`) vs CPU ref SSIM **`0.9838`**, PSNR **`35.13 dB`** (`Y 33.53 dB`) — **`+13.39 dB` jump** from initial baseline (`21.66 dB`), just **`0.044 dB` on luma Y / `0.075 dB` overall** from full CPU encoder, **`ff_err = 0`, `vpx_err = 0`**.

@@ -53,9 +53,10 @@ All shaders are pure WGSL (`#![forbid(unsafe_code)]`, zero CUDA/NVENC lock-in) a
 | Real `rustren-showreel` 60f (closed-loop Y+U+V + overhang fix) | `ff_err=0 vpx_err=0` | `9.85 + 3.06 ms` GPU | `77.5 fps` GPU | SSIM `0.9761`, PSNR `34.82 dB` (`U 45.83 / V 42.18`), `1,231,324 B` |
 | Real `rustren-showreel` 60f (+ GPU `adaptive_split` `64->32->16`) | `ff_err=0 vpx_err=0` | `11.91 + 3.22 ms` GPU | `66.1 fps` GPU | SSIM `0.9778`, PSNR `34.97 dB` (`Y 33.41`), `1,261,222 B` |
 | **Real `rustren-showreel` 60f (+ majority-vote `ZERO_MV` leaf MV)** | **`ff_err=0 vpx_err=0`** | **`21.33 + 4.09 ms` (`O(n^2)` host vote)** | **`+ 22.64 ms` entropy** | **SSIM `0.9815`, PSNR `35.05 dB` (`Y 33.48`, `0.044 dB` gap!), `915,080 B` (`-27.4%`)** |
-| **Full fused `ME + res + FDCT + quant + sparse + IDCT recon`** | **`OK (1521/65536 nz)`** | **`3.79 ms`** | **`264.2 fps`** | **Latest T4 run (`eede15c`)** |
-| **Pass 5b `loopfilter_apply.wgsl` (`horiz8`)** | **`65536/65536 OK`** | **`3.29 ms`** | **`303.7 fps`** | **Race-free bit-exact `filter8`** |
-| **Pass 5c 2D `vert->horiz` `filter8` (single submit)** | **`65536/65536 OK`** | **`3.28 ms`** | **`305.2 fps`** | **Full 2D deblocking in VRAM** |
+| **Full fused `ME + res + FDCT + quant + sparse + IDCT recon`** | **`OK (1521/65536 nz)`** | **`3.58 ms`** | **`279.3 fps`** | **Latest T4 run (`subpel_me` suite)** |
+| **Pass 2b `subpel_me.wgsl` (8-tap half->quarter pel)** | **`1024/1024 OK`** | **`7.83 ms`** | **`127.7 fps`** | **Bit-exact vs `refine_subpel_8tap`** |
+| **Pass 5b `loopfilter_apply.wgsl` (`horiz8`)** | **`65536/65536 OK`** | **`3.01 ms`** | **`332.0 fps`** | **Race-free bit-exact `filter8`** |
+| **Pass 5c 2D `vert->horiz` `filter8` (single submit)** | **`65536/65536 OK`** | **`3.08 ms`** | **`324.5 fps`** | **Full 2D deblocking in VRAM** |
 
 ## GPU Validation Strategy (Colab CLI)
 
