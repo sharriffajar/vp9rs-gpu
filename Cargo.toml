@@ -18,3 +18,7 @@ pollster = { version = "0.4", optional = true }
 [[example]]
 name = "gpu_smoke"
 required-features = ["gpu"]
+
+[[example]]
+name = "gpu_webm_e2e"
+required-features = ["gpu"]
