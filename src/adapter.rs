@@ -56,6 +56,165 @@ impl AdapterScratch {
     }
 }
 
+/// Computes VP9 `adaptive_split` decisions (`64->32->16`) directly from the GPU 8x8 MV/SAD grid.
+///
+/// Returns `(splits, leaf_origins)` where:
+/// - `splits` matches `vp9rs_core::backend::FrameAnalysis::splits` preorder traversal
+///   (only pushed when `has_rows && has_cols && bs_mi >= 4`).
+/// - `leaf_origins` has length `(width / 8) * (height / 8)`, packing `leaf_bx | (leaf_by << 16)`
+///   so GPU residual/IDCT shaders can snap every 8x8 block to its exact leaf block's MV.
+pub fn compute_adaptive_splits_from_mvs(
+    width: u32,
+    height: u32,
+    mvs: &[MvCandidate],
+) -> Result<(Vec<bool>, Vec<u32>), GpuBackendError> {
+    if width == 0 || height == 0 || width % 8 != 0 || height % 8 != 0 {
+        return Err(GpuBackendError::InvalidDimensions(format!(
+            "width ({width}) and height ({height}) must be non-zero multiples of 8"
+        )));
+    }
+    let mi_cols = (width / 8) as usize;
+    let mi_rows = (height / 8) as usize;
+    let total_blocks = mi_cols * mi_rows;
+    if mvs.len() < total_blocks {
+        return Err(GpuBackendError::InvalidDimensions(format!(
+            "mvs too small: got {}, need {total_blocks}",
+            mvs.len()
+        )));
+    }
+
+    let mut splits = Vec::new();
+    let mut leaf_origins = vec![0u32; total_blocks];
+    let sb_cols = mi_cols.div_ceil(8);
+    let sb_rows = mi_rows.div_ceil(8);
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_split(
+        mi_row: usize,
+        mi_col: usize,
+        bs_mi: usize,
+        mi_cols: usize,
+        mi_rows: usize,
+        mvs: &[MvCandidate],
+        splits: &mut Vec<bool>,
+        leaf_origins: &mut [u32],
+    ) {
+        if mi_row >= mi_rows || mi_col >= mi_cols {
+            return;
+        }
+        let half = bs_mi >> 1;
+        let has_rows = mi_row + half < mi_rows;
+        let has_cols = mi_col + half < mi_cols;
+        let overhangs = mi_row + bs_mi > mi_rows || mi_col + bs_mi > mi_cols;
+
+        let do_split = if bs_mi == 1 {
+            false
+        } else if !(has_rows && has_cols) {
+            true
+        } else if bs_mi >= 4 {
+            let s = if overhangs {
+                true
+            } else {
+                let mut max_q = 0u64;
+                let mut min_q = u64::MAX;
+                for qi in 0..4usize {
+                    let qr = mi_row + (qi >> 1) * half;
+                    let qc = mi_col + (qi & 1) * half;
+                    let mut sum = 0u64;
+                    for r in qr..(qr + half) {
+                        let off = r * mi_cols;
+                        for c in qc..(qc + half) {
+                            sum += u64::from(mvs[off + c].sad);
+                        }
+                    }
+                    max_q = max_q.max(sum);
+                    min_q = min_q.min(sum);
+                }
+                let q_pixels = (half * half * 64) as u64;
+                let thresh = q_pixels * 3;
+                let high_thresh = q_pixels * 10;
+                (max_q >= thresh && (min_q == 0 || min_q * 4 < max_q))
+                    || (max_q >= high_thresh && max_q > min_q * 2)
+            };
+            splits.push(s);
+            s
+        } else {
+            overhangs
+        };
+
+        if do_split {
+            walk_split(
+                mi_row,
+                mi_col,
+                half,
+                mi_cols,
+                mi_rows,
+                mvs,
+                splits,
+                leaf_origins,
+            );
+            walk_split(
+                mi_row,
+                mi_col + half,
+                half,
+                mi_cols,
+                mi_rows,
+                mvs,
+                splits,
+                leaf_origins,
+            );
+            walk_split(
+                mi_row + half,
+                mi_col,
+                half,
+                mi_cols,
+                mi_rows,
+                mvs,
+                splits,
+                leaf_origins,
+            );
+            walk_split(
+                mi_row + half,
+                mi_col + half,
+                half,
+                mi_cols,
+                mi_rows,
+                mvs,
+                splits,
+                leaf_origins,
+            );
+            return;
+        }
+
+        let origin = (mi_col as u32) | ((mi_row as u32) << 16);
+        let max_r = (mi_row + bs_mi).min(mi_rows);
+        let max_c = (mi_col + bs_mi).min(mi_cols);
+        for r in mi_row..max_r {
+            let off = r * mi_cols;
+            for c in mi_col..max_c {
+                leaf_origins[off + c] = origin;
+            }
+        }
+    }
+
+    for sb_row in 0..sb_rows {
+        for sb_col in 0..sb_cols {
+            walk_split(
+                sb_row * 8,
+                sb_col * 8,
+                8,
+                mi_cols,
+                mi_rows,
+                mvs,
+                &mut splits,
+                &mut leaf_origins,
+            );
+        }
+    }
+
+    Ok((splits, leaf_origins))
+}
+
 /// Converts a GPU [`SparseLumaFrame`] and optional [`ChromaUvCoeffs`] directly into a validated
 /// [`FrameAnalysis`] using reusable [`AdapterScratch`] buffers (no `V9CB` pack/unpack roundtrip
 /// and no per-frame `8.3 MB` luma grid allocation).
@@ -527,5 +686,35 @@ mod tests {
         };
         let err = sparse_gpu_to_packed_analysis(32, 32, false, 96, &luma, None).unwrap_err();
         assert!(matches!(err, GpuBackendError::ReadbackError(_)));
+    }
+
+    #[test]
+    fn compute_adaptive_splits_from_mvs_1080p() {
+        let (w, h) = (1920u32, 1080u32);
+        let mi_cols = (w / 8) as usize;
+        let mi_rows = (h / 8) as usize;
+        let mut mvs = vec![
+            MvCandidate {
+                dy: 0,
+                dx: 0,
+                sad: 0
+            };
+            mi_cols * mi_rows
+        ];
+        // Trigger localized motion inside the top-left 64x64 superblock (first 16x16 quadrant).
+        mvs[0].sad = 2000;
+        mvs[1].sad = 2000;
+        mvs[mi_cols].sad = 2000;
+        mvs[mi_cols + 1].sad = 2000;
+        let (splits, origins) = compute_adaptive_splits_from_mvs(w, h, &mvs).expect("splits");
+        assert_eq!(origins.len(), mi_cols * mi_rows);
+        assert!(
+            splits[0],
+            "top-left 64x64 SB must split on localized motion"
+        );
+        // Block (bx=4, by=0) is inside the right 32x32 quadrant, so its origin is (4, 0).
+        assert_eq!(origins[4], 4);
+        // Bottom overhang row (by=134) is populated and non-zero.
+        assert_ne!(origins[134 * mi_cols + 200], 0);
     }
 }
