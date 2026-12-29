@@ -132,14 +132,11 @@ fn main() {
         ctx.adapter_name, ctx.backend
     );
 
-    // 1. Real moving-sequence GPU sparse ping-pong -> direct adapter -> FrameAnalysis -> WebM
+    // 1. Real moving-sequence closed-loop full VRAM pipeline (IDCT8x8 recon + superblock MV)
+    //    -> VRAM chroma U+V (superblock MV) -> direct adapter -> FrameAnalysis -> streaming WebM
     let uv_w = w / 2;
     let uv_h = h / 2;
     let luma_bx = w / 8;
-    ctx.push_sparse_ref(&frames[0].y, w, h, w)
-        .expect("push ref");
-    ctx.push_chroma_sparse_ref(&frames[0].u, &frames[0].v, uv_w, uv_h, uv_w, luma_bx)
-        .expect("push chroma ref");
     let mut cpu_backend = CpuAnalysisBackend;
     let kf_view = Yuv420Frame {
         width: w,
@@ -153,6 +150,12 @@ fn main() {
         .expect("analyze keyframe");
     let kf_packed = PackedFrameAnalysis::from_analysis(&kf_analysis);
     let kf_pkt = encode_from_packed_analysis(&kf_packed).expect("encode keyframe");
+
+    // Seed GPU reference planes with the EXACT reconstructed keyframe (zero open-loop drift!).
+    ctx.push_full_vram_ref(&kf_rec.y, w, h, w)
+        .expect("push full vram ref");
+    ctx.push_chroma_sparse_ref(&kf_rec.u, &kf_rec.v, uv_w, uv_h, uv_w, luma_bx)
+        .expect("push chroma ref");
 
     let mut direct_frames: Vec<WebmFrame> = Vec::with_capacity(num_frames as usize);
     direct_frames.push(WebmFrame {
@@ -175,8 +178,8 @@ fn main() {
     for (i, frame) in frames[1..].iter().enumerate() {
         let t0 = Instant::now();
         let res = ctx
-            .run_sparse_pipeline_next(&frame.y, w, h, w, me_cfg, q_idx)
-            .expect("sparse gpu");
+            .run_full_vram_pipeline_sb_next(&frame.y, w, h, w, me_cfg, q_idx)
+            .expect("full vram sb gpu");
         gpu_luma_secs += t0.elapsed().as_secs_f64();
         total_nz_sum += u64::from(res.total_nz);
 

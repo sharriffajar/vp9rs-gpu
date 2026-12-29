@@ -67,7 +67,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let x0 = bx * 8u;
     let y0 = by * 8u;
 
-    let luma_blk = (by * 2u) * params.luma_blocks_x + (bx * 2u);
+    let sb_x = (bx / 4u) * 4u;
+    let sb_y = (by / 4u) * 4u;
+    let luma_blk = (sb_y * 2u) * params.luma_blocks_x + (sb_x * 2u);
     let mv_word = luma_mv_buf[luma_blk].x;
     let dy = unpack_i16(mv_word & 0xFFFFu) / 2;
     let dx = unpack_i16((mv_word >> 16u) & 0xFFFFu) / 2;

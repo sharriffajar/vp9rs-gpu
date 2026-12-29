@@ -47,7 +47,9 @@ All shaders are pure WGSL (`#![forbid(unsafe_code)]`, zero CUDA/NVENC lock-in) a
 | Direct GPU `SparseVramFrame` -> `V9CB` -> WebM (30f, luma inter) | `ff_err=0 vpx_err=0` | `6.13 + 40.43 ms` | `21.5 fps` (1-thr CPU entropy) | `588,670 B`, `295.7 KB/f` `V9CB` |
 | **Direct GPU full-color YUV420 -> `AdapterScratch` -> WebM (30f, CPU UV res)** | `ff_err=0 vpx_err=0` | `5.87 + 6.38 + 35.27 ms` | `21.0 fps` (1-thr CPU entropy) | `1,284,335 B` (vs `106.42 ms` CPU contract) |
 | **VRAM-resident `chroma_uv_sparse.wgsl` (`960x540` U+V, single submit)** | **exact byte match** | **`2.55 ms`** | **`392.7 fps`** | **`97.1%` zeros** (`29,507 / 1,029,120`), **`2.50x` faster** than `6.38 ms` |
-| **Full VRAM YUV420 GPU (`luma + chroma U+V`) -> WebM (30f)** | **`ff_err=0 vpx_err=0`** | **`6.43 + 2.55 ms` GPU** | **`111.4 fps` GPU** | **`1,284,335 B`** (`+ 46.25 ms` 1-thr CPU entropy vs `131.97 ms` CPU ref) |
+| **Full VRAM YUV420 GPU (`luma + chroma U+V`) -> WebM (30f synthetic)** | `ff_err=0 vpx_err=0` | `6.43 + 2.55 ms` GPU | `111.4 fps` GPU | `1,284,335 B` (`+ 46.25 ms` 1-thr CPU entropy) |
+| **Real `rustren-showreel` 60f (open-loop, mismatched MV)** | `ff_err=0 vpx_err=0` | `5.27 + 1.88 ms` GPU | `139.9 fps` GPU | SSIM `0.8847`, PSNR `21.66 dB` (drift diagnosed) |
+| **Real `rustren-showreel` 60f (closed-loop `IDCT` + SB MV + `kf_rec`)** | **`ff_err=0 vpx_err=0`** | **`9.53 + 2.62 ms` GPU** | **`82.3 fps` GPU** | **SSIM `0.9729`, PSNR `34.65 dB`** (`min 27.01`), `1,191,055 B` (`+ 28.55 ms` 1-thr CPU entropy vs `96.22 ms` CPU ref) |
 | **Full fused `ME + res + FDCT + quant + sparse + IDCT recon`** | **`OK (1521/65536 nz)`** | **`3.79 ms`** | **`264.2 fps`** | **Latest T4 run (`eede15c`)** |
 | **Pass 5b `loopfilter_apply.wgsl` (`horiz8`)** | **`65536/65536 OK`** | **`3.29 ms`** | **`303.7 fps`** | **Race-free bit-exact `filter8`** |
 | **Pass 5c 2D `vert->horiz` `filter8` (single submit)** | **`65536/65536 OK`** | **`3.28 ms`** | **`305.2 fps`** | **Full 2D deblocking in VRAM** |

@@ -25,8 +25,10 @@ Verified on Google Colab `Tesla T4` (driver `580.82.07`, `wgpu 24`):
 - **Pass 5c full 2D `filter8` deblocking (`loopfilter_apply_vert.wgsl` -> `loopfilter_apply.wgsl`, single submit, `1080p`):** **`3.28 ms/frame` (`305.2 fps`)**, **`65,536/65,536`** pixels bit-exact.
 - **Pass 5b `loopfilter_apply.wgsl` horizontal `filter8` (`1080p`):** **`3.29 ms/frame` (`303.7 fps`)**, **`65,536/65,536`** pixels bit-exact.
 - **Chroma UV `960x540` (`tx8x8_quant.wgsl`):** **`1.94 ms/frame` (`516.2 fps`)**.
-- **Real moving `1080p` (`q=96`, 30 frames):** **`6.43 ms/frame` (`155.6 fps`)** luma (`98.3%` zeros, `35,071 / 2,073,600`) + **`2.55 ms/frame` (`392.7 fps`)** VRAM-resident chroma U+V (`97.1%` zeros, `29,507 / 1,029,120`, `chroma_uv_sparse.wgsl` reading GPU `mv_buf` directly) = **`8.98 ms/frame` (`111.4 fps`) full YUV420 on GPU**.
-- **Direct GPU full-color YUV420 -> `FrameAnalysis` -> WebM e2e (zero `CpuAnalysisBackend` on inter frames, zero `V9CB` roundtrip):** GPU luma **`6.43 ms/f`** + VRAM chroma U+V **`2.55 ms/f`** (down **`2.50x`** from `6.38 ms/f` CPU-residual path) + `AdapterScratch` & 1-thread CPU entropy **`46.25 ms/f`** (vs `131.97 ms/f` CPU contract on Colab host) -> WebM (`1,284,335 B`, exact byte match with CPU-residual chroma run), **`ff_err = 0`, `vpx_err = 0`**.
+- **Real `1080p` footage (`rustren-showreel`, 60f, `q=96`, closed-loop `IDCT8x8` recon + superblock MV + streaming `mux_webm_vp9_into`):**
+  - GPU closed-loop luma **`9.53 ms/f` (`104.9 fps`, `98.9%` zeros)** + VRAM chroma U+V **`2.62 ms/f` (`382.4 fps`, `99.6%` zeros)** = **`12.15 ms/f` (`82.3 fps`) full YUV420 on GPU**.
+  - End-to-end (incl. `AdapterScratch` + 1-thr CPU entropy on Colab 2-vCPU): **`40.70 ms/f`** vs **`96.22 ms/f`** CPU ref (**`2.36x` faster**).
+  - **Quality (after superblock MV + `kf_rec` closed-loop fix):** SSIM **`0.9729`**, PSNR **`34.65 dB`** (`min 27.01 / max 48.76 dB`) vs CPU ref SSIM **`0.9838`**, PSNR **`35.13 dB`** (`min 27.06 / max 48.93 dB`) — **`+13.00 dB` jump** from open-loop/mismatched-MV baseline (`21.66 dB` / `0.8847`), **`ff_err = 0`, `vpx_err = 0`**.
 - **Contract WebM verification (CPU ref incl. chroma UV):** `PackedFrameAnalysis` (`V9CB`, `472.5 KB/frame`) -> `encode_from_packed_analysis` -> WebM (`1,993,244 B`), **`ff_err = 0`, `vpx_err = 0`**.
 
 ## Entry Gate (All Green Against `vp9rs v0.2.1`)

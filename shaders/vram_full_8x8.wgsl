@@ -126,7 +126,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let stride_words = params.stride >> 2u;
     let x0_word = x0 >> 2u;
 
-    let mv_word = mv_buf[blk].x;
+    var mv_blk = blk;
+    if (params.pad1 != 0u) {
+        let sb_x = (bx / 8u) * 8u;
+        let sb_y = (by / 8u) * 8u;
+        mv_blk = sb_y * params.blocks_x + sb_x;
+    }
+    let mv_word = mv_buf[mv_blk].x;
     let dy = unpack_i16(mv_word & 0xFFFFu);
     let dx = unpack_i16((mv_word >> 16u) & 0xFFFFu);
     let rx0 = u32(clamp(i32(x0) + dx, 0, i32(params.width) - 8));

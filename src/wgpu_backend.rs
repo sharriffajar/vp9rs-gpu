@@ -1899,6 +1899,36 @@ impl WgpuContext {
         cfg: MeConfig,
         q_idx: u8,
     ) -> Result<SparseVramFrame, GpuBackendError> {
+        self.run_full_vram_pipeline_inner(cur_y, width, height, stride, cfg, q_idx, false)
+    }
+
+    /// Closed-loop variant of [`Self::run_full_vram_pipeline_next`] that snaps every 8x8 block's
+    /// residual and `IDCT8x8` reconstruction to the **64x64 superblock top-left MV**, matching
+    /// `vp9rs_gpu::sparse_gpu_to_frame_analysis_with_scratch` (`adaptive_split = false`) with
+    /// zero MV-granularity drift.
+    pub fn run_full_vram_pipeline_sb_next(
+        &mut self,
+        cur_y: &[u8],
+        width: u32,
+        height: u32,
+        stride: u32,
+        cfg: MeConfig,
+        q_idx: u8,
+    ) -> Result<SparseVramFrame, GpuBackendError> {
+        self.run_full_vram_pipeline_inner(cur_y, width, height, stride, cfg, q_idx, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_full_vram_pipeline_inner(
+        &mut self,
+        cur_y: &[u8],
+        width: u32,
+        height: u32,
+        stride: u32,
+        cfg: MeConfig,
+        q_idx: u8,
+        sb_mv_mode: bool,
+    ) -> Result<SparseVramFrame, GpuBackendError> {
         const MAX_SPARSE: u32 = 131_072;
         validate_me_inputs(cur_y, cur_y, width, height, stride)?;
         self.ensure_full_scratch(width, height, stride, MAX_SPARSE);
@@ -1932,7 +1962,7 @@ impl WgpuContext {
             (dc_q >> 1) as u32,
             ((ac_q * 3) >> 3) as u32,
             MAX_SPARSE,
-            0,
+            u32::from(sb_mv_mode),
             0,
         ];
         let cur_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(cur_y));
@@ -2338,15 +2368,20 @@ impl WgpuContext {
         luma_blocks_x: u32,
         max_sparse: u32,
     ) -> Result<(), GpuBackendError> {
-        let luma_mv = &self
-            .sparse_scratch
-            .as_ref()
-            .ok_or_else(|| {
-                GpuBackendError::DeviceError(
-                    "call push_sparse_ref before chroma sparse pipeline".to_owned(),
-                )
-            })?
-            .mv_buf;
+        let luma_mv = if let Some(fs) = self.full_scratch.as_ref() {
+            &fs.mv_buf
+        } else {
+            &self
+                .sparse_scratch
+                .as_ref()
+                .ok_or_else(|| {
+                    GpuBackendError::DeviceError(
+                        "call push_full_vram_ref or push_sparse_ref before chroma sparse pipeline"
+                            .to_owned(),
+                    )
+                })?
+                .mv_buf
+        };
 
         let needs_alloc = match &self.chroma_sparse_scratch {
             Some(s) => {
