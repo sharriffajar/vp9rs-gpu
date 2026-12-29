@@ -20,6 +20,9 @@ pub const ME_SAD_WGSL: &str = include_str!("../shaders/me_sad.wgsl");
 /// Embedded WGSL source for Pass 4 (bit-exact 8x8 FDCT + quantize).
 pub const TX8X8_QUANT_WGSL: &str = include_str!("../shaders/tx8x8_quant.wgsl");
 
+/// Embedded WGSL source for fused Pass 3+4 (VRAM-resident residual + FDCT8x8 + quantize).
+pub const RESIDUAL_TX8X8_QUANT_WGSL: &str = include_str!("../shaders/residual_tx8x8_quant.wgsl");
+
 /// Embedded WGSL source for Pass 5 (8-pixel horizontal loop filter edge mask).
 pub const LOOPFILTER_MASK_WGSL: &str = include_str!("../shaders/loopfilter_mask.wgsl");
 

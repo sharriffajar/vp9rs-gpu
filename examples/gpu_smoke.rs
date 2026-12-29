@@ -106,4 +106,37 @@ fn main() {
         "lf_mask_1080p_reused={lf_ms:.2}ms ({:.1} fps)",
         1000.0 / lf_ms
     );
+
+    // 3. Fused VRAM-resident pipeline (Pass 2 ME -> Pass 3+4 residual + FDCT8x8 + quant)
+    let fused_p = ctx
+        .run_vram_pipeline(&cur_p, &ref_p, pw, ph, pw, cfg, 96)
+        .expect("fused parity");
+    assert_eq!(fused_p.mvs, gpu_mvs, "fused ME mismatch!");
+    assert_eq!(
+        fused_p.qcoeffs.len(),
+        1024 * 64,
+        "fused qcoeff length mismatch"
+    );
+    // Zero-residual interior blocks (exact shift recovered) must produce all-zero qcoeffs.
+    let interior_idx = 1 * 32 + 1;
+    let interior_nz = fused_p.qcoeffs[interior_idx * 64..(interior_idx + 1) * 64]
+        .iter()
+        .any(|&v| v != 0);
+    assert!(!interior_nz, "interior exact-shift block must be all-zero!");
+    println!("parity_fused_vram_256x256=OK");
+
+    let _ = ctx
+        .run_vram_pipeline(&cur_hd, &ref_hd, w, h, w, cfg, 96)
+        .expect("fused warmup");
+    let t3 = Instant::now();
+    for _ in 0..iters {
+        let _ = ctx
+            .run_vram_pipeline(&cur_hd, &ref_hd, w, h, w, cfg, 96)
+            .expect("fused bench");
+    }
+    let fused_ms = t3.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+    println!(
+        "fused_vram_1080p={fused_ms:.2}ms ({:.1} fps, single submit: ME+residual+FDCT+quant+readback)",
+        1000.0 / fused_ms
+    );
 }
