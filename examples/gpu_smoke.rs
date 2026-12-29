@@ -139,4 +139,45 @@ fn main() {
         "fused_vram_1080p={fused_ms:.2}ms ({:.1} fps, single submit: ME+residual+FDCT+quant+readback)",
         1000.0 / fused_ms
     );
+
+    // 4. Sparse VRAM ping-pong pipeline (only uploads cur_y, reads back non-zero qcoeffs only)
+    ctx.push_sparse_ref(&ref_p, pw, ph, pw)
+        .expect("push sparse ref");
+    let sp_p = ctx
+        .run_sparse_pipeline_next(&cur_p, pw, ph, pw, cfg, 96)
+        .expect("sparse parity");
+    assert_eq!(sp_p.mvs, gpu_mvs, "sparse ME mismatch!");
+    let mut sp_dense = vec![0i32; 1024 * 64];
+    for &(idx, qc) in &sp_p.entries {
+        sp_dense[idx as usize] = qc;
+    }
+    assert_eq!(
+        sp_dense, fused_p.qcoeffs,
+        "sparse qcoeffs diverged from dense!"
+    );
+    println!(
+        "parity_sparse_pingpong_256x256=OK nz={}/{}",
+        sp_p.total_nz,
+        1024 * 64
+    );
+
+    ctx.push_sparse_ref(&ref_hd, w, h, w)
+        .expect("push sparse ref hd");
+    let _ = ctx
+        .run_sparse_pipeline_next(&cur_hd, w, h, w, cfg, 96)
+        .expect("sparse warmup");
+    let t4 = Instant::now();
+    let mut last_nz = 0u32;
+    for _ in 0..iters {
+        let f = ctx
+            .run_sparse_pipeline_next(&cur_hd, w, h, w, cfg, 96)
+            .expect("sparse bench");
+        last_nz = f.total_nz;
+    }
+    let sp_ms = t4.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+    println!(
+        "sparse_pingpong_1080p={sp_ms:.2}ms ({:.1} fps, nz={last_nz}/{})",
+        1000.0 / sp_ms,
+        total_blocks * 64
+    );
 }

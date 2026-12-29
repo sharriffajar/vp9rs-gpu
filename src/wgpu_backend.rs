@@ -2,7 +2,8 @@
 
 use crate::{
     pack_bytes_u32, validate_me_inputs, GpuBackendError, MeConfig, MvCandidate,
-    LOOPFILTER_MASK_WGSL, ME_SAD_WGSL, RESIDUAL_TX8X8_QUANT_WGSL, TX8X8_QUANT_WGSL,
+    LOOPFILTER_MASK_WGSL, ME_SAD_WGSL, RESIDUAL_TX8X8_QUANT_SPARSE_WGSL, RESIDUAL_TX8X8_QUANT_WGSL,
+    TX8X8_QUANT_WGSL,
 };
 use std::borrow::Cow;
 use wgpu::util::DeviceExt;
@@ -55,6 +56,37 @@ struct FusedScratch {
     fused_bg: wgpu::BindGroup,
 }
 
+struct SparseScratch {
+    width: u32,
+    height: u32,
+    stride: u32,
+    /// `false` => slot A is cur, slot B is ref. `true` => slot B is cur, slot A is ref.
+    flip: bool,
+    me_params_buf: wgpu::Buffer,
+    tx_params_buf: wgpu::Buffer,
+    slot_a: wgpu::Buffer,
+    slot_b: wgpu::Buffer,
+    mv_buf: wgpu::Buffer,
+    count_buf: wgpu::Buffer,
+    sparse_buf: wgpu::Buffer,
+    mv_staging: wgpu::Buffer,
+    count_staging: wgpu::Buffer,
+    sparse_staging: wgpu::Buffer,
+    me_bg_ab: wgpu::BindGroup,
+    me_bg_ba: wgpu::BindGroup,
+    sp_bg_ab: wgpu::BindGroup,
+    sp_bg_ba: wgpu::BindGroup,
+}
+
+/// Sparse non-zero coefficient stream returned by [`WgpuContext::run_sparse_pipeline_next`].
+pub struct SparseVramFrame {
+    pub mvs: Vec<MvCandidate>,
+    /// Total non-zero coefficients produced by the GPU (if `> entries.len()`, caller can fall back).
+    pub total_nz: u32,
+    /// `(linear_coeff_idx, qcoeff)` pairs where `linear_coeff_idx = blk * 64 + k`.
+    pub entries: Vec<(u32, i32)>,
+}
+
 /// Output of the single-submission VRAM-resident frame pipeline (`Pass 2 -> Pass 3+4`).
 pub struct VramFrameResult {
     pub mvs: Vec<MvCandidate>,
@@ -75,10 +107,13 @@ pub struct WgpuContext {
     lf_bgl: wgpu::BindGroupLayout,
     fused_pipeline: wgpu::ComputePipeline,
     fused_bgl: wgpu::BindGroupLayout,
+    sparse_pipeline: wgpu::ComputePipeline,
+    sparse_bgl: wgpu::BindGroupLayout,
     me_scratch: Option<MeScratch>,
     tx_scratch: Option<TxScratch>,
     lf_scratch: Option<LfScratch>,
     fused_scratch: Option<FusedScratch>,
+    sparse_scratch: Option<SparseScratch>,
 }
 
 fn bgl_entry(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLayoutEntry {
@@ -252,6 +287,36 @@ impl WgpuContext {
             cache: None,
         });
 
+        // Fused Pass 3+4 sparse: VRAM-resident ping-pong + atomic non-zero output stream
+        let sparse_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("residual_tx8x8_quant_sparse.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(RESIDUAL_TX8X8_QUANT_SPARSE_WGSL)),
+        });
+        let sparse_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sparse bgl"),
+            entries: &[
+                bgl_entry(0, wgpu::BufferBindingType::Uniform),
+                bgl_entry(1, wgpu::BufferBindingType::Storage { read_only: true }),
+                bgl_entry(2, wgpu::BufferBindingType::Storage { read_only: true }),
+                bgl_entry(3, wgpu::BufferBindingType::Storage { read_only: true }),
+                bgl_entry(4, wgpu::BufferBindingType::Storage { read_only: false }),
+                bgl_entry(5, wgpu::BufferBindingType::Storage { read_only: false }),
+            ],
+        });
+        let sparse_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("sparse pl"),
+            bind_group_layouts: &[&sparse_bgl],
+            push_constant_ranges: &[],
+        });
+        let sparse_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("sparse pipeline"),
+            layout: Some(&sparse_pl),
+            module: &sparse_shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
         Ok(Self {
             adapter_name: info.name,
             backend: format!("{:?}", info.backend),
@@ -265,10 +330,13 @@ impl WgpuContext {
             lf_bgl,
             fused_pipeline,
             fused_bgl,
+            sparse_pipeline,
+            sparse_bgl,
             me_scratch: None,
             tx_scratch: None,
             lf_scratch: None,
             fused_scratch: None,
+            sparse_scratch: None,
         })
     }
 
@@ -916,5 +984,332 @@ impl WgpuContext {
         s.qcoeff_staging.unmap();
 
         Ok(VramFrameResult { mvs, qcoeffs })
+    }
+
+    fn ensure_sparse_scratch(&mut self, width: u32, height: u32, stride: u32, max_sparse: u32) {
+        let need_alloc = !matches!(
+            &self.sparse_scratch,
+            Some(s) if s.width == width && s.height == height && s.stride == stride
+        );
+        if !need_alloc {
+            return;
+        }
+        let blocks_x = width / 8;
+        let blocks_y = height / 8;
+        let total_blocks = blocks_x * blocks_y;
+        let plane_bytes_len = (stride as u64) * (height as u64);
+        let mv_bytes_len = (total_blocks as u64) * 8;
+        let sparse_bytes_len = (max_sparse as u64) * 8;
+
+        let me_params_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sp me params"),
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let tx_params_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sp tx params"),
+            size: 48,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let slot_a = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sp slot_a"),
+            size: plane_bytes_len,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let slot_b = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sp slot_b"),
+            size: plane_bytes_len,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mv_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sp mv_buf"),
+            size: mv_bytes_len,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let count_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sp count_buf"),
+            size: 4,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let sparse_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sp sparse_buf"),
+            size: sparse_bytes_len,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let mv_staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sp mv_staging"),
+            size: mv_bytes_len,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let count_staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sp count_staging"),
+            size: 4,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let sparse_staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sp sparse_staging"),
+            size: sparse_bytes_len,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let make_me_bg = |cur: &wgpu::Buffer, refb: &wgpu::Buffer| {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("sp me bg"),
+                layout: &self.me_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: me_params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: cur.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: refb.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: mv_buf.as_entire_binding(),
+                    },
+                ],
+            })
+        };
+        let make_sp_bg = |cur: &wgpu::Buffer, refb: &wgpu::Buffer| {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("sp tx bg"),
+                layout: &self.sparse_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: tx_params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: cur.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: refb.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: mv_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: count_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: sparse_buf.as_entire_binding(),
+                    },
+                ],
+            })
+        };
+        let me_bg_ab = make_me_bg(&slot_a, &slot_b);
+        let me_bg_ba = make_me_bg(&slot_b, &slot_a);
+        let sp_bg_ab = make_sp_bg(&slot_a, &slot_b);
+        let sp_bg_ba = make_sp_bg(&slot_b, &slot_a);
+
+        self.sparse_scratch = Some(SparseScratch {
+            width,
+            height,
+            stride,
+            flip: false,
+            me_params_buf,
+            tx_params_buf,
+            slot_a,
+            slot_b,
+            mv_buf,
+            count_buf,
+            sparse_buf,
+            mv_staging,
+            count_staging,
+            sparse_staging,
+            me_bg_ab,
+            me_bg_ba,
+            sp_bg_ab,
+            sp_bg_ba,
+        });
+    }
+
+    /// Seeds the VRAM-resident reference plane (`ref_y`) for subsequent ping-pong calls.
+    pub fn push_sparse_ref(
+        &mut self,
+        ref_y: &[u8],
+        width: u32,
+        height: u32,
+        stride: u32,
+    ) -> Result<(), GpuBackendError> {
+        const MAX_SPARSE: u32 = 131_072; // 1 MiB sparse readback cap
+        validate_me_inputs(ref_y, ref_y, width, height, stride)?;
+        self.ensure_sparse_scratch(width, height, stride, MAX_SPARSE);
+        let ref_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(ref_y));
+        let s = self.sparse_scratch.as_mut().expect("sparse_scratch init");
+        s.flip = false; // next call writes cur into slot_a, reads ref from slot_b
+        self.queue.write_buffer(&s.slot_b, 0, &ref_bytes);
+        Ok(())
+    }
+
+    /// Runs the VRAM-resident ping-pong pipeline uploading ONLY `cur_y` and reading back
+    /// only non-zero quantized coefficients (`<= 1 MiB` fast path), then swaps `cur <-> ref`
+    /// in VRAM with zero copy.
+    pub fn run_sparse_pipeline_next(
+        &mut self,
+        cur_y: &[u8],
+        width: u32,
+        height: u32,
+        stride: u32,
+        cfg: MeConfig,
+        q_idx: u8,
+    ) -> Result<SparseVramFrame, GpuBackendError> {
+        const MAX_SPARSE: u32 = 131_072; // 1 MiB sparse readback cap
+        validate_me_inputs(cur_y, cur_y, width, height, stride)?;
+        self.ensure_sparse_scratch(width, height, stride, MAX_SPARSE);
+
+        let blocks_x = width / 8;
+        let blocks_y = height / 8;
+        let total_blocks = blocks_x * blocks_y;
+        let mv_bytes_len = (total_blocks as u64) * 8;
+        let sparse_bytes_len = (MAX_SPARSE as u64) * 8;
+
+        let dc_q = i32::from(vp9rs_core::tables::DC_QLOOKUP[usize::from(q_idx)]);
+        let ac_q = i32::from(vp9rs_core::tables::AC_QLOOKUP[usize::from(q_idx)]);
+        let me_params: [u32; 8] = [
+            width,
+            height,
+            stride,
+            blocks_x,
+            blocks_y,
+            cfg.search_range.max(0) as u32,
+            0,
+            0,
+        ];
+        let tx_params: [u32; 12] = [
+            width,
+            height,
+            stride,
+            blocks_x,
+            blocks_y,
+            dc_q as u32,
+            ac_q as u32,
+            (dc_q >> 1) as u32,
+            ((ac_q * 3) >> 3) as u32,
+            MAX_SPARSE,
+            0,
+            0,
+        ];
+        let cur_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(cur_y));
+
+        let s = self.sparse_scratch.as_ref().expect("sparse_scratch init");
+        let cur_buf = if !s.flip { &s.slot_a } else { &s.slot_b };
+        let me_bg = if !s.flip { &s.me_bg_ab } else { &s.me_bg_ba };
+        let sp_bg = if !s.flip { &s.sp_bg_ab } else { &s.sp_bg_ba };
+
+        self.queue
+            .write_buffer(&s.me_params_buf, 0, &u32_slice_to_le_bytes(&me_params));
+        self.queue
+            .write_buffer(&s.tx_params_buf, 0, &u32_slice_to_le_bytes(&tx_params));
+        self.queue.write_buffer(cur_buf, 0, &cur_bytes);
+        self.queue
+            .write_buffer(&s.count_buf, 0, &0u32.to_le_bytes());
+
+        let groups = total_blocks.div_ceil(64);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sparse pipeline encoder"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("sparse me+tx pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.me_pipeline);
+            pass.set_bind_group(0, me_bg, &[]);
+            pass.dispatch_workgroups(groups, 1, 1);
+            pass.set_pipeline(&self.sparse_pipeline);
+            pass.set_bind_group(0, sp_bg, &[]);
+            pass.dispatch_workgroups(groups, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&s.mv_buf, 0, &s.mv_staging, 0, mv_bytes_len);
+        encoder.copy_buffer_to_buffer(&s.count_buf, 0, &s.count_staging, 0, 4);
+        encoder.copy_buffer_to_buffer(&s.sparse_buf, 0, &s.sparse_staging, 0, sparse_bytes_len);
+        self.queue.submit(Some(encoder.finish()));
+
+        let mv_slice = s.mv_staging.slice(..);
+        let cnt_slice = s.count_staging.slice(..);
+        let sp_slice = s.sparse_staging.slice(..);
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let (tx3, rx3) = std::sync::mpsc::channel();
+        mv_slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx1.send(res);
+        });
+        cnt_slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx2.send(res);
+        });
+        sp_slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx3.send(res);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        rx1.recv()
+            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
+            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
+        rx2.recv()
+            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
+            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
+        rx3.recv()
+            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
+            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
+
+        let mv_data = mv_slice.get_mapped_range();
+        let mut mvs = Vec::with_capacity(total_blocks as usize);
+        for chunk in mv_data.chunks_exact(8) {
+            let packed_mv = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let sad = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            mvs.push(MvCandidate::from_gpu_words(packed_mv, sad));
+        }
+        drop(mv_data);
+        s.mv_staging.unmap();
+
+        let cnt_data = cnt_slice.get_mapped_range();
+        let total_nz = u32::from_le_bytes([cnt_data[0], cnt_data[1], cnt_data[2], cnt_data[3]]);
+        drop(cnt_data);
+        s.count_staging.unmap();
+
+        let keep = total_nz.min(MAX_SPARSE) as usize;
+        let sp_data = sp_slice.get_mapped_range();
+        let mut entries = Vec::with_capacity(keep);
+        for chunk in sp_data[..keep * 8].chunks_exact(8) {
+            let idx = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let qc = i32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            entries.push((idx, qc));
+        }
+        drop(sp_data);
+        s.sparse_staging.unmap();
+
+        // Zero-copy VRAM ping-pong: this frame's cur_y becomes the next frame's ref_y.
+        if let Some(s) = &mut self.sparse_scratch {
+            s.flip = !s.flip;
+        }
+        Ok(SparseVramFrame {
+            mvs,
+            total_nz,
+            entries,
+        })
     }
 }
