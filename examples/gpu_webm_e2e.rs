@@ -82,6 +82,17 @@ fn gen_moving_frame(width: u32, height: u32, t: u32) -> Yuv420Buf {
     }
 }
 
+fn read_one_yuv_frame(file: &mut File, width: u32, height: u32, buf: &mut Yuv420Buf) -> bool {
+    if file.read_exact(&mut buf.y).is_err() {
+        return false;
+    }
+    file.read_exact(&mut buf.u).expect("read u plane");
+    file.read_exact(&mut buf.v).expect("read v plane");
+    buf.width = width;
+    buf.height = height;
+    true
+}
+
 fn load_yuv_frames(path: &str, width: u32, height: u32, max_frames: usize) -> Vec<Yuv420Buf> {
     let y_len = (width * height) as usize;
     let uv_len = ((width / 2) * (height / 2)) as usize;
@@ -115,12 +126,115 @@ fn main() {
         .unwrap_or("/tmp/gpu_e2e_1080p.webm");
     let num_frames: u32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(20);
     let input_yuv = args.get(3).map(String::as_str);
+    let stream_only = args.get(4).is_some_and(|s| s == "--stream");
     let (w, h) = (1920u32, 1080u32);
     let q_idx: u8 = 96;
     let me_cfg = MeConfig { search_range: 8 };
     let lossy_cfg = LossyConfig::new(q_idx);
 
     let mut ctx = WgpuContext::new().expect("wgpu init");
+    let uv_w = w / 2;
+    let uv_h = h / 2;
+    let luma_bx = w / 8;
+    let mut cpu_backend = CpuAnalysisBackend;
+
+    if stream_only {
+        let path = input_yuv.expect("--stream requires <input.yuv>");
+        let mut file = File::open(path).expect("open input yuv");
+        let y_len = (w * h) as usize;
+        let uv_len = (uv_w * uv_h) as usize;
+        let mut frame = Yuv420Buf {
+            width: w,
+            height: h,
+            y: vec![0u8; y_len],
+            u: vec![0u8; uv_len],
+            v: vec![0u8; uv_len],
+        };
+        assert!(read_one_yuv_frame(&mut file, w, h, &mut frame), "empty yuv");
+        let (kf_analysis, kf_rec) = cpu_backend
+            .analyze_frame(&frame.as_frame(), None, lossy_cfg)
+            .expect("analyze keyframe");
+        let kf_pkt = encode_from_analysis(&kf_analysis).expect("encode keyframe");
+        ctx.push_full_vram_ref(&kf_rec.y, w, h, w)
+            .expect("push full vram ref");
+        ctx.push_chroma_full_ref(&kf_rec.u, &kf_rec.v, uv_w, uv_h, uv_w, luma_bx)
+            .expect("push chroma full ref");
+        drop(kf_analysis);
+        drop(kf_rec);
+
+        let mut direct_frames = vec![WebmFrame {
+            is_keyframe: true,
+            timestamp_ms: 0,
+            color: kf_pkt,
+            alpha: None,
+        }];
+        let mut scratch = AdapterScratch::new();
+        let mut u_q_grid = vec![0i32; ((uv_w / 8) * (uv_h / 8) * 64) as usize];
+        let mut v_q_grid = vec![0i32; ((uv_w / 8) * (uv_h / 8) * 64) as usize];
+        let mut count = 1u32;
+        let t_all = Instant::now();
+        while count < num_frames && read_one_yuv_frame(&mut file, w, h, &mut frame) {
+            let mvs = ctx
+                .run_full_vram_me_and_subpel(&frame.y, w, h, w, me_cfg)
+                .expect("me+subpel");
+            let (splits, leaf_origins) =
+                compute_adaptive_splits_from_mvs(w, h, &mvs).expect("splits");
+            let res = ctx
+                .run_full_vram_pipeline_adaptive_subpel_after_me(
+                    &leaf_origins,
+                    w,
+                    h,
+                    w,
+                    me_cfg,
+                    q_idx,
+                )
+                .expect("full adaptive subpel");
+            let chroma_res = ctx
+                .run_chroma_full_adaptive_subpel_next(
+                    &frame.u, &frame.v, uv_w, uv_h, uv_w, luma_bx, q_idx,
+                )
+                .expect("chroma adaptive subpel");
+            scatter_sparse(&chroma_res.u_entries, &mut u_q_grid);
+            scatter_sparse(&chroma_res.v_entries, &mut v_q_grid);
+            let analysis = sparse_gpu_to_frame_analysis_adaptive_subpel_with_scratch(
+                w,
+                h,
+                false,
+                q_idx,
+                &res.as_view(),
+                Some(ChromaUvCoeffs {
+                    u_8: &u_q_grid,
+                    v_8: &v_q_grid,
+                }),
+                &splits,
+                &leaf_origins,
+                &mut scratch,
+            )
+            .expect("adapter");
+            clear_sparse(&chroma_res.u_entries, &mut u_q_grid);
+            clear_sparse(&chroma_res.v_entries, &mut v_q_grid);
+            let pkt = encode_from_analysis(&analysis).expect("encode");
+            direct_frames.push(WebmFrame {
+                is_keyframe: false,
+                timestamp_ms: u64::from(count) * 1000 / 30,
+                color: pkt,
+                alpha: None,
+            });
+            count += 1;
+        }
+        {
+            let mut f = BufWriter::new(File::create(out_webm).expect("create webm"));
+            mux_webm_vp9_into(w, h, 30, 1, false, &direct_frames, &mut f).expect("mux webm");
+        }
+        let elapsed_ms = t_all.elapsed().as_secs_f64() * 1000.0;
+        let bytes = fs::metadata(out_webm).expect("stat").len();
+        println!(
+            "stream_mode=OK frames={count} elapsed_ms={elapsed_ms:.1} ms_per_frame={:.2} bytes={bytes}",
+            elapsed_ms / f64::from((count - 1).max(1))
+        );
+        return;
+    }
+
     let frames: Vec<Yuv420Buf> = match input_yuv {
         Some(path) => load_yuv_frames(path, w, h, num_frames as usize),
         None => (0..num_frames).map(|t| gen_moving_frame(w, h, t)).collect(),
@@ -135,10 +249,6 @@ fn main() {
 
     // 1. Real moving-sequence closed-loop full VRAM pipeline (IDCT8x8 recon + superblock MV)
     //    -> VRAM chroma U+V (superblock MV) -> direct adapter -> FrameAnalysis -> streaming WebM
-    let uv_w = w / 2;
-    let uv_h = h / 2;
-    let luma_bx = w / 8;
-    let mut cpu_backend = CpuAnalysisBackend;
     let kf_view = Yuv420Frame {
         width: w,
         height: h,

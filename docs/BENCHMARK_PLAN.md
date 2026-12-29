@@ -59,6 +59,13 @@ All shaders are pure WGSL (`#![forbid(unsafe_code)]`, zero CUDA/NVENC lock-in) a
 | **Pass 5b `loopfilter_apply.wgsl` (`horiz8`)** | **`65536/65536 OK`** | **`3.01 ms`** | **`332.0 fps`** | **Race-free bit-exact `filter8`** |
 | **Pass 5c 2D `vert->horiz` `filter8` (single submit)** | **`65536/65536 OK`** | **`3.08 ms`** | **`324.5 fps`** | **Full 2D deblocking in VRAM** |
 
+### Peak Host RAM, CPU & VRAM Footprint (`1920x1080`, `rustren-showreel`)
+
+| Backend / Mode | Workload | Peak Host RSS | Avg CPU | Peak VRAM | GPU Util | Wall Time |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `vp9rs` CPU (`ffths-run`, `balanced`, 12-core Xeon) | 600f `1080p` `--crf 32` | `1.97 GiB` (`2,060,632 KB`) | `849%` (~8.5 cores) | N/A | N/A | `5.36 s` (`111.9 fps`) |
+| `vp9rs-gpu --stream` (Tesla T4, Vulkan, `q=96`) | 60f `1080p` (`874,154 B`) | **`382.1 MiB`** (`391,220 KB`) | **`76%`** (< 1 core) | **`124 MiB`** (`+124 MiB` delta) | `78%` | `10.30 s` incl. cold `wgpu` init (`3.97 s` encode) |
+
 ## GPU Validation Strategy (Colab CLI)
 
 Real GPU tests run on **Colab CLI** (Vulkan/WebGPU backend via `wgpu`) to avoid blocking on headless CPU-only hosts:
