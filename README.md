@@ -25,10 +25,10 @@ Verified on Google Colab `Tesla T4` (driver `580.82.07`, `wgpu 24`):
 - **Pass 5c full 2D `filter8` deblocking (`loopfilter_apply_vert.wgsl` -> `loopfilter_apply.wgsl`, single submit, `1080p`):** **`3.28 ms/frame` (`305.2 fps`)**, **`65,536/65,536`** pixels bit-exact.
 - **Pass 5b `loopfilter_apply.wgsl` horizontal `filter8` (`1080p`):** **`3.29 ms/frame` (`303.7 fps`)**, **`65,536/65,536`** pixels bit-exact.
 - **Chroma UV `960x540` (`tx8x8_quant.wgsl`):** **`1.94 ms/frame` (`516.2 fps`)**.
-- **Real `1080p` footage (`rustren-showreel`, 60f, `q=96`, closed-loop Y+U+V `IDCT8x8` recon + superblock MV + streaming `mux_webm_vp9_into`):**
-  - GPU closed-loop luma **`9.85 ms/f` (`101.5 fps`, `98.9%` zeros)** + closed-loop VRAM chroma U+V **`3.06 ms/f` (`326.7 fps`, `99.6%` zeros)** = **`12.91 ms/f` (`77.5 fps`) full closed-loop YUV420 on GPU**.
-  - End-to-end (incl. `AdapterScratch` + 1-thr CPU entropy on Colab 2-vCPU): **`39.45 ms/f`** vs **`68.83 ms/f`** CPU ref (**`1.74x` faster**).
-  - **Quality (closed-loop Y+U+V + chroma overhang fix):** SSIM **`0.9761`** (`Y 0.9713 / U 0.9864 / V 0.9854`), PSNR **`34.82 dB`** (`Y 33.25 / U 45.83 / V 42.18`, `min 27.03 / max 48.76 dB`) vs CPU ref SSIM **`0.9838`**, PSNR **`35.13 dB`** — **`+13.16 dB` jump** from initial baseline (`21.66 dB` / `0.8847`), just **`0.31 dB`** from full CPU encoder, **`ff_err = 0`, `vpx_err = 0`**.
+- **Real `1080p` footage (`rustren-showreel`, 60f, `q=96`, closed-loop Y+U+V `IDCT8x8` + GPU `adaptive_split` `64->32->16` + streaming `mux_webm_vp9_into`):**
+  - GPU closed-loop luma **`11.91 ms/f` (`83.9 fps`, `98.9%` zeros)** + closed-loop VRAM chroma U+V **`3.22 ms/f` (`310.2 fps`, `99.5%` zeros)** = **`15.13 ms/f` (`66.1 fps`) full adaptive closed-loop YUV420 on GPU**.
+  - End-to-end (incl. `AdapterScratch` + 1-thr CPU entropy on Colab 2-vCPU): **`45.07 ms/f`** vs **`90.44 ms/f`** CPU ref (**`2.01x` faster**).
+  - **Quality:** SSIM **`0.9778`** (`Y 0.9736 / U 0.9868 / V 0.9858`), PSNR **`34.97 dB`** (`Y 33.41 / U 45.88 / V 42.16`, `min 27.04 / max 48.76 dB`) vs CPU ref SSIM **`0.9838`**, PSNR **`35.13 dB`** (`Y 33.53 dB`) — **`+13.31 dB` jump** from initial baseline (`21.66 dB`), just **`0.12 dB` on luma Y / `0.16 dB` overall** from full CPU encoder, **`ff_err = 0`, `vpx_err = 0`**.
 - **Contract WebM verification (CPU ref incl. chroma UV):** `PackedFrameAnalysis` (`V9CB`, `472.5 KB/frame`) -> `encode_from_packed_analysis` -> WebM (`1,993,244 B`), **`ff_err = 0`, `vpx_err = 0`**.
 
 ## Entry Gate (All Green Against `vp9rs v0.2.1`)

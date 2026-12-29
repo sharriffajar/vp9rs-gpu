@@ -227,6 +227,56 @@ pub fn sparse_gpu_to_frame_analysis_with_scratch(
     chroma: Option<ChromaUvCoeffs<'_>>,
     scratch: &mut AdapterScratch,
 ) -> Result<FrameAnalysis, GpuBackendError> {
+    sparse_gpu_to_frame_analysis_inner(
+        width,
+        height,
+        is_keyframe,
+        q_idx,
+        luma,
+        chroma,
+        None,
+        scratch,
+    )
+}
+
+/// Adaptive-partition variant of [`sparse_gpu_to_frame_analysis_with_scratch`].
+///
+/// Consumes `splits` (produced by [`compute_adaptive_splits_from_mvs`]) and sets
+/// `cfg.adaptive_split = true`, matching `vp9rs-core`'s `64->32->16` partition traversal.
+#[allow(clippy::too_many_arguments)]
+pub fn sparse_gpu_to_frame_analysis_adaptive_with_scratch(
+    width: u32,
+    height: u32,
+    is_keyframe: bool,
+    q_idx: u8,
+    luma: &SparseLumaFrame<'_>,
+    chroma: Option<ChromaUvCoeffs<'_>>,
+    splits: &[bool],
+    scratch: &mut AdapterScratch,
+) -> Result<FrameAnalysis, GpuBackendError> {
+    sparse_gpu_to_frame_analysis_inner(
+        width,
+        height,
+        is_keyframe,
+        q_idx,
+        luma,
+        chroma,
+        Some(splits),
+        scratch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sparse_gpu_to_frame_analysis_inner(
+    width: u32,
+    height: u32,
+    is_keyframe: bool,
+    q_idx: u8,
+    luma: &SparseLumaFrame<'_>,
+    chroma: Option<ChromaUvCoeffs<'_>>,
+    adaptive_splits: Option<&[bool]>,
+    scratch: &mut AdapterScratch,
+) -> Result<FrameAnalysis, GpuBackendError> {
     if width == 0 || height == 0 || width % 8 != 0 || height % 8 != 0 {
         return Err(GpuBackendError::InvalidDimensions(format!(
             "width ({width}) and height ({height}) must be non-zero multiples of 8"
@@ -287,14 +337,16 @@ pub fn sparse_gpu_to_frame_analysis_with_scratch(
         }
     }
 
+    let mut cfg = gpu_lossy_config(q_idx, is_keyframe);
+    cfg.adaptive_split = adaptive_splits.is_some();
     let mut analysis = FrameAnalysis {
         width,
         height,
         is_keyframe,
-        cfg: gpu_lossy_config(q_idx, is_keyframe),
+        cfg,
         mi_cols,
         mi_rows,
-        splits: Vec::new(),
+        splits: adaptive_splits.map(<[bool]>::to_vec).unwrap_or_default(),
         blocks: Vec::new(),
         y_coeffs_32: Vec::new(),
         u_coeffs_32: Vec::new(),
@@ -322,6 +374,7 @@ pub fn sparse_gpu_to_frame_analysis_with_scratch(
         scratch.leaf_v.reserve(16);
     }
 
+    let mut split_idx = 0usize;
     for sb_row in 0..sb_rows {
         for sb_col in 0..sb_cols {
             walk_partition(
@@ -336,6 +389,8 @@ pub fn sparse_gpu_to_frame_analysis_with_scratch(
                 luma.mvs,
                 &scratch.y_grid,
                 chroma,
+                adaptive_splits,
+                &mut split_idx,
                 &mut scratch.leaf_y,
                 &mut scratch.leaf_u,
                 &mut scratch.leaf_v,
@@ -417,6 +472,8 @@ fn walk_partition(
     mvs: &[MvCandidate],
     y_grid: &[[i32; 64]],
     chroma: Option<ChromaUvCoeffs<'_>>,
+    adaptive_splits: Option<&[bool]>,
+    split_idx: &mut usize,
     leaf_y: &mut Vec<[i32; 64]>,
     leaf_u: &mut Vec<[i32; 64]>,
     leaf_v: &mut Vec<[i32; 64]>,
@@ -433,8 +490,22 @@ fn walk_partition(
 
     // Mirror TileEncoder::encode_partition (VP9 spec 6.4.6):
     // - Edge blocks where !(has_rows && has_cols) always split when bs_mi > 1.
-    // - Interior blocks with overhangs also split when adaptive_split = false.
-    let do_split = bs_mi > 1 && (!(has_rows && has_cols) || overhangs);
+    // - When adaptive_splits is Some, consume split decisions for bs_mi >= 4 interior blocks.
+    let do_split = if bs_mi == 1 {
+        false
+    } else if !(has_rows && has_cols) {
+        true
+    } else if let Some(sp) = adaptive_splits {
+        if bs_mi >= 4 {
+            let s = sp[*split_idx];
+            *split_idx += 1;
+            s
+        } else {
+            overhangs
+        }
+    } else {
+        overhangs
+    };
     if do_split {
         walk_partition(
             mi_row,
@@ -448,6 +519,8 @@ fn walk_partition(
             mvs,
             y_grid,
             chroma,
+            adaptive_splits,
+            split_idx,
             leaf_y,
             leaf_u,
             leaf_v,
@@ -465,6 +538,8 @@ fn walk_partition(
             mvs,
             y_grid,
             chroma,
+            adaptive_splits,
+            split_idx,
             leaf_y,
             leaf_u,
             leaf_v,
@@ -482,6 +557,8 @@ fn walk_partition(
             mvs,
             y_grid,
             chroma,
+            adaptive_splits,
+            split_idx,
             leaf_y,
             leaf_u,
             leaf_v,
@@ -499,6 +576,8 @@ fn walk_partition(
             mvs,
             y_grid,
             chroma,
+            adaptive_splits,
+            split_idx,
             leaf_y,
             leaf_u,
             leaf_v,
@@ -716,5 +795,27 @@ mod tests {
         assert_eq!(origins[4], 4);
         // Bottom overhang row (by=134) is populated and non-zero.
         assert_ne!(origins[134 * mi_cols + 200], 0);
+
+        // Encode through vp9rs_core::backend::encode_from_analysis with adaptive_split = true.
+        let mut scratch = AdapterScratch::new();
+        let luma = SparseLumaFrame {
+            mvs: &mvs,
+            total_nz: 1,
+            entries: &[(0, 5)],
+        };
+        let analysis = sparse_gpu_to_frame_analysis_adaptive_with_scratch(
+            w,
+            h,
+            false,
+            96,
+            &luma,
+            None,
+            &splits,
+            &mut scratch,
+        )
+        .expect("adaptive frame analysis");
+        assert!(analysis.cfg.adaptive_split);
+        let pkt = vp9rs_core::backend::encode_from_analysis(&analysis).expect("encode adaptive");
+        assert!(!pkt.is_empty());
     }
 }

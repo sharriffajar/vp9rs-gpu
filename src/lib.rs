@@ -12,8 +12,8 @@ pub mod wgpu_backend;
 
 pub use adapter::{
     compute_adaptive_splits_from_mvs, gpu_lossy_config, sparse_gpu_to_frame_analysis,
-    sparse_gpu_to_frame_analysis_with_scratch, sparse_gpu_to_packed_analysis, AdapterScratch,
-    ChromaUvCoeffs, SparseLumaFrame,
+    sparse_gpu_to_frame_analysis_adaptive_with_scratch, sparse_gpu_to_frame_analysis_with_scratch,
+    sparse_gpu_to_packed_analysis, AdapterScratch, ChromaUvCoeffs, SparseLumaFrame,
 };
 pub use vp9rs_core::backend::{
     encode_from_analysis, encode_from_packed_analysis, BlockDecision, EntropyStateSnapshot,

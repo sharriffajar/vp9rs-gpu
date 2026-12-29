@@ -34,6 +34,7 @@ const COSPI_28_64: i32 = 3196;
 @group(0) @binding(4) var<storage, read_write> sparse_count: atomic<u32>;
 @group(0) @binding(5) var<storage, read_write> sparse_out: array<vec2<u32>>;
 @group(0) @binding(6) var<storage, read_write> recon_y: array<u32>;
+@group(0) @binding(7) var<storage, read> leaf_origins: array<u32>;
 
 fn dct_round_shift(x: i32) -> i32 {
     return (x + 8192) >> 14u;
@@ -127,10 +128,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let x0_word = x0 >> 2u;
 
     var mv_blk = blk;
-    if (params.pad1 != 0u) {
+    if (params.pad1 == 1u) {
         let sb_x = (bx / 8u) * 8u;
         let sb_y = (by / 8u) * 8u;
         mv_blk = sb_y * params.blocks_x + sb_x;
+    } else if (params.pad1 == 2u) {
+        let origin = leaf_origins[blk];
+        let lbx = origin & 0xFFFFu;
+        let lby = origin >> 16u;
+        mv_blk = lby * params.blocks_x + lbx;
     }
     let mv_word = mv_buf[mv_blk].x;
     let dy = unpack_i16(mv_word & 0xFFFFu);

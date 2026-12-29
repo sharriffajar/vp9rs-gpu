@@ -34,6 +34,7 @@ const COSPI_28_64: i32 = 3196;
 @group(0) @binding(4) var<storage, read_write> sparse_count: atomic<u32>;
 @group(0) @binding(5) var<storage, read_write> sparse_out: array<vec2<u32>>;
 @group(0) @binding(6) var<storage, read_write> recon_plane: array<u32>;
+@group(0) @binding(7) var<storage, read> leaf_origins: array<u32>;
 
 fn dct_round_shift(x: i32) -> i32 {
     return (x + 8192) >> 14u;
@@ -136,9 +137,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    let sb_x = (bx / 4u) * 4u;
-    let sb_y = (by / 4u) * 4u;
-    let luma_blk = (sb_y * 2u) * params.luma_blocks_x + (sb_x * 2u);
+    let use_leaf = (params.plane_flag & 0x40000000u) != 0u;
+    var luma_blk: u32 = 0u;
+    if (use_leaf) {
+        let origin = leaf_origins[(by * 2u) * params.luma_blocks_x + (bx * 2u)];
+        let lbx = origin & 0xFFFFu;
+        let lby = origin >> 16u;
+        luma_blk = lby * params.luma_blocks_x + lbx;
+    } else {
+        let sb_x = (bx / 4u) * 4u;
+        let sb_y = (by / 4u) * 4u;
+        luma_blk = (sb_y * 2u) * params.luma_blocks_x + (sb_x * 2u);
+    }
     let mv_word = luma_mv_buf[luma_blk].x;
     let dy = unpack_i16(mv_word & 0xFFFFu) / 2;
     let dx = unpack_i16((mv_word >> 16u) & 0xFFFFu) / 2;
@@ -250,7 +260,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var dequant: array<i32, 64>;
     var any_nz: bool = false;
-    let base = params.plane_flag | (blk * 64u);
+    let base = (params.plane_flag & 0x80000000u) | (blk * 64u);
     for (var k: u32 = 0u; k < 64u; k = k + 1u) {
         let c = out_c[k] / 2;
         var q: i32 = params.ac_q;

@@ -49,6 +49,7 @@ struct FullVramScratch {
     tx_params_buf: wgpu::Buffer,
     slot_a: wgpu::Buffer,
     slot_b: wgpu::Buffer,
+    leaf_origins_buf: wgpu::Buffer,
     mv_buf: wgpu::Buffer,
     count_buf: wgpu::Buffer,
     sparse_buf: wgpu::Buffer,
@@ -497,6 +498,7 @@ impl WgpuContext {
                 bgl_entry(4, wgpu::BufferBindingType::Storage { read_only: false }),
                 bgl_entry(5, wgpu::BufferBindingType::Storage { read_only: false }),
                 bgl_entry(6, wgpu::BufferBindingType::Storage { read_only: false }),
+                bgl_entry(7, wgpu::BufferBindingType::Storage { read_only: true }),
             ],
         });
         let full_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1853,6 +1855,12 @@ impl WgpuContext {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let leaf_origins_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("full leaf_origins"),
+            size: (((width / 8) * (height / 8)) as u64 * 4).max(4),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let make_full_bg = |cur: &wgpu::Buffer, refb: &wgpu::Buffer, recon: &wgpu::Buffer| {
             self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("full tx+idct bg"),
@@ -1886,6 +1894,10 @@ impl WgpuContext {
                         binding: 6,
                         resource: recon.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: leaf_origins_buf.as_entire_binding(),
+                    },
                 ],
             })
         };
@@ -1903,6 +1915,7 @@ impl WgpuContext {
             tx_params_buf,
             slot_a,
             slot_b,
+            leaf_origins_buf,
             mv_buf,
             count_buf,
             sparse_buf,
@@ -1945,7 +1958,7 @@ impl WgpuContext {
         cfg: MeConfig,
         q_idx: u8,
     ) -> Result<SparseVramFrame, GpuBackendError> {
-        self.run_full_vram_pipeline_inner(cur_y, width, height, stride, cfg, q_idx, false)
+        self.run_full_vram_pipeline_inner(cur_y, width, height, stride, cfg, q_idx, 0, true)
     }
 
     /// Closed-loop variant of [`Self::run_full_vram_pipeline_next`] that snaps every 8x8 block's
@@ -1961,7 +1974,114 @@ impl WgpuContext {
         cfg: MeConfig,
         q_idx: u8,
     ) -> Result<SparseVramFrame, GpuBackendError> {
-        self.run_full_vram_pipeline_inner(cur_y, width, height, stride, cfg, q_idx, true)
+        self.run_full_vram_pipeline_inner(cur_y, width, height, stride, cfg, q_idx, 1, true)
+    }
+
+    /// Adaptive-split Phase A: uploads `cur_y` to `full_scratch.slot_a`, runs ONLY `me_pipeline`
+    /// against the current VRAM reconstructed reference, and returns per-8x8 MVs/SADs so the host
+    /// can call `compute_adaptive_splits_from_mvs`.
+    pub fn run_full_vram_me_only(
+        &mut self,
+        cur_y: &[u8],
+        width: u32,
+        height: u32,
+        stride: u32,
+        cfg: MeConfig,
+    ) -> Result<Vec<MvCandidate>, GpuBackendError> {
+        const MAX_SPARSE: u32 = 131_072;
+        validate_me_inputs(cur_y, cur_y, width, height, stride)?;
+        self.ensure_full_scratch(width, height, stride, MAX_SPARSE);
+
+        let blocks_x = width / 8;
+        let blocks_y = height / 8;
+        let total_blocks = blocks_x * blocks_y;
+        let mv_bytes_len = (total_blocks as u64) * 8;
+        let me_params: [u32; 8] = [
+            width,
+            height,
+            stride,
+            blocks_x,
+            blocks_y,
+            cfg.search_range.max(0) as u32,
+            0,
+            0,
+        ];
+        let cur_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(cur_y));
+
+        let s = self.full_scratch.as_ref().expect("full_scratch init");
+        let me_bg = if !s.flip { &s.me_bg_ab } else { &s.me_bg_ba };
+        self.queue
+            .write_buffer(&s.me_params_buf, 0, &u32_slice_to_le_bytes(&me_params));
+        self.queue.write_buffer(&s.slot_a, 0, &cur_bytes);
+
+        let groups = total_blocks.div_ceil(64);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("full vram me_only encoder"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("full vram me_only pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.me_pipeline);
+            pass.set_bind_group(0, me_bg, &[]);
+            pass.dispatch_workgroups(groups, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&s.mv_buf, 0, &s.mv_staging, 0, mv_bytes_len);
+        self.queue.submit(Some(encoder.finish()));
+
+        let mv_slice = s.mv_staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        mv_slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        rx.recv()
+            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
+            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
+
+        let mv_data = mv_slice.get_mapped_range();
+        let mut mvs = Vec::with_capacity(total_blocks as usize);
+        for i in 0..total_blocks as usize {
+            let off = i * 8;
+            let packed = u32::from_le_bytes([
+                mv_data[off],
+                mv_data[off + 1],
+                mv_data[off + 2],
+                mv_data[off + 3],
+            ]);
+            let sad = u32::from_le_bytes([
+                mv_data[off + 4],
+                mv_data[off + 5],
+                mv_data[off + 6],
+                mv_data[off + 7],
+            ]);
+            mvs.push(MvCandidate::from_gpu_words(packed, sad));
+        }
+        drop(mv_data);
+        s.mv_staging.unmap();
+        Ok(mvs)
+    }
+
+    /// Adaptive-split Phase B: uploads `leaf_origins` (`leaf_bx | (leaf_by << 16)` per 8x8 block)
+    /// and runs `vram_full_8x8` (`mv_mode = 2`) reusing `slot_a` and `mv_buf` from Phase A.
+    pub fn run_full_vram_pipeline_adaptive_after_me(
+        &mut self,
+        leaf_origins: &[u32],
+        width: u32,
+        height: u32,
+        stride: u32,
+        cfg: MeConfig,
+        q_idx: u8,
+    ) -> Result<SparseVramFrame, GpuBackendError> {
+        let s = self.full_scratch.as_ref().ok_or_else(|| {
+            GpuBackendError::DeviceError("call run_full_vram_me_only first".into())
+        })?;
+        self.queue
+            .write_buffer(&s.leaf_origins_buf, 0, &u32_slice_to_le_bytes(leaf_origins));
+        self.run_full_vram_pipeline_inner(&[], width, height, stride, cfg, q_idx, 2, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1973,10 +2093,13 @@ impl WgpuContext {
         stride: u32,
         cfg: MeConfig,
         q_idx: u8,
-        sb_mv_mode: bool,
+        mv_mode: u32,
+        run_me: bool,
     ) -> Result<SparseVramFrame, GpuBackendError> {
         const MAX_SPARSE: u32 = 131_072;
-        validate_me_inputs(cur_y, cur_y, width, height, stride)?;
+        if run_me {
+            validate_me_inputs(cur_y, cur_y, width, height, stride)?;
+        }
         self.ensure_full_scratch(width, height, stride, MAX_SPARSE);
 
         let blocks_x = width / 8;
@@ -2008,10 +2131,14 @@ impl WgpuContext {
             (dc_q >> 1) as u32,
             ((ac_q * 3) >> 3) as u32,
             MAX_SPARSE,
-            u32::from(sb_mv_mode),
+            mv_mode,
             0,
         ];
-        let cur_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(cur_y));
+        let cur_bytes = if run_me {
+            u32_slice_to_le_bytes(&pack_bytes_u32(cur_y))
+        } else {
+            Vec::new()
+        };
 
         let s = self.full_scratch.as_ref().expect("full_scratch init");
         let me_bg = if !s.flip { &s.me_bg_ab } else { &s.me_bg_ba };
@@ -2021,11 +2148,13 @@ impl WgpuContext {
             &s.full_bg_ba
         };
 
-        self.queue
-            .write_buffer(&s.me_params_buf, 0, &u32_slice_to_le_bytes(&me_params));
+        if run_me {
+            self.queue
+                .write_buffer(&s.me_params_buf, 0, &u32_slice_to_le_bytes(&me_params));
+            self.queue.write_buffer(&s.slot_a, 0, &cur_bytes);
+        }
         self.queue
             .write_buffer(&s.tx_params_buf, 0, &u32_slice_to_le_bytes(&tx_params));
-        self.queue.write_buffer(&s.slot_a, 0, &cur_bytes);
         self.queue
             .write_buffer(&s.count_buf, 0, &0u32.to_le_bytes());
 
@@ -2040,14 +2169,18 @@ impl WgpuContext {
                 label: Some("full vram me+tx+idct pass"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.me_pipeline);
-            pass.set_bind_group(0, me_bg, &[]);
-            pass.dispatch_workgroups(groups, 1, 1);
+            if run_me {
+                pass.set_pipeline(&self.me_pipeline);
+                pass.set_bind_group(0, me_bg, &[]);
+                pass.dispatch_workgroups(groups, 1, 1);
+            }
             pass.set_pipeline(&self.full_pipeline);
             pass.set_bind_group(0, full_bg, &[]);
             pass.dispatch_workgroups(groups, 1, 1);
         }
-        encoder.copy_buffer_to_buffer(&s.mv_buf, 0, &s.mv_staging, 0, mv_bytes_len);
+        if run_me {
+            encoder.copy_buffer_to_buffer(&s.mv_buf, 0, &s.mv_staging, 0, mv_bytes_len);
+        }
         encoder.copy_buffer_to_buffer(&s.count_buf, 0, &s.count_staging, 0, 4);
         encoder.copy_buffer_to_buffer(&s.sparse_buf, 0, &s.sparse_staging, 0, sparse_bytes_len);
         self.queue.submit(Some(encoder.finish()));
@@ -2878,6 +3011,15 @@ impl WgpuContext {
                         binding: 6,
                         resource: recon.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: self
+                            .full_scratch
+                            .as_ref()
+                            .expect("full_scratch required for chroma_full")
+                            .leaf_origins_buf
+                            .as_entire_binding(),
+                    },
                 ],
             })
         };
@@ -2972,8 +3114,59 @@ impl WgpuContext {
         luma_blocks_x: u32,
         q_idx: u8,
     ) -> Result<SparseChromaFrame, GpuBackendError> {
+        self.run_chroma_full_inner(
+            cur_u,
+            cur_v,
+            uv_w,
+            uv_h,
+            uv_stride,
+            luma_blocks_x,
+            q_idx,
+            false,
+        )
+    }
+
+    /// Adaptive-split variant of [`Self::run_chroma_full_next`] that looks up the leaf origin
+    /// per chroma block from `full_scratch.leaf_origins_buf`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_chroma_full_adaptive_next(
+        &mut self,
+        cur_u: &[u8],
+        cur_v: &[u8],
+        uv_w: u32,
+        uv_h: u32,
+        uv_stride: u32,
+        luma_blocks_x: u32,
+        q_idx: u8,
+    ) -> Result<SparseChromaFrame, GpuBackendError> {
+        self.run_chroma_full_inner(
+            cur_u,
+            cur_v,
+            uv_w,
+            uv_h,
+            uv_stride,
+            luma_blocks_x,
+            q_idx,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_chroma_full_inner(
+        &mut self,
+        cur_u: &[u8],
+        cur_v: &[u8],
+        uv_w: u32,
+        uv_h: u32,
+        uv_stride: u32,
+        luma_blocks_x: u32,
+        q_idx: u8,
+        use_leaf_origins: bool,
+    ) -> Result<SparseChromaFrame, GpuBackendError> {
         const MAX_CHROMA_SPARSE: u32 = 65_536;
         const PLANE_V_FLAG: u32 = 0x8000_0000;
+        const USE_LEAF_FLAG: u32 = 0x4000_0000;
+        let mode_flag = if use_leaf_origins { USE_LEAF_FLAG } else { 0 };
         self.ensure_chroma_full_scratch(uv_w, uv_h, uv_stride, luma_blocks_x, MAX_CHROMA_SPARSE)?;
 
         let uv_blocks_x = uv_w / 8;
@@ -2996,7 +3189,7 @@ impl WgpuContext {
             dc_bias as u32,
             ac_bias as u32,
             MAX_CHROMA_SPARSE,
-            0,
+            mode_flag,
         ];
         let v_params: [u32; 12] = [
             uv_w,
@@ -3010,7 +3203,7 @@ impl WgpuContext {
             dc_bias as u32,
             ac_bias as u32,
             MAX_CHROMA_SPARSE,
-            PLANE_V_FLAG,
+            PLANE_V_FLAG | mode_flag,
         ];
 
         let u_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(cur_u));
