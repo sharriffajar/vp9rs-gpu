@@ -44,7 +44,8 @@ All shaders are pure WGSL (`#![forbid(unsafe_code)]`, zero CUDA/NVENC lock-in) a
 | Fused `ME + residual + FDCT8x8 + quant` (dense) | `OK` | `11.23 ms` | `89.1 fps` | Single submit, 8.3 MB readback |
 | Fused VRAM ping-pong + sparse atomic (synthetic) | `OK (1521/65536 nz)` | `2.90 ms` | `344.6 fps` | `cur_y` upload + `<= 1 MiB` sparse |
 | Fused VRAM ping-pong + sparse (real motion, 30f) | `ff_err=0 vpx_err=0` | **`6.92 ms`** | **`144.5 fps`** | **`98.3%` zeros** (`35,071 / 2,073,600`) |
-| **Full fused `ME + res + FDCT + quant + sparse + IDCT recon`** | **`OK (1521/65536 nz)`** | **`5.36 ms`** | **`186.6 fps`** | **`10.57x` vs separate `56.67 ms`** |
+| **Full fused `ME + res + FDCT + quant + sparse + IDCT recon`** | **`OK (1521/65536 nz)`** | **`3.82 ms`** | **`261.5 fps`** | **Latest T4 run (`17a9b14`)** |
+| **Pass 5b `loopfilter_apply.wgsl` (`horiz8`)** | **`65536/65536 OK`** | **`3.20 ms`** | **`312.3 fps`** | **Race-free bit-exact `filter8`** |
 
 ## GPU Validation Strategy (Colab CLI)
 

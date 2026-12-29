@@ -39,6 +39,9 @@ pub const LOOPFILTER_MASK_WGSL: &str = include_str!("../shaders/loopfilter_mask.
 /// Embedded WGSL source for Pass 5b (bit-exact horizontal `filter8` deblocking pass).
 pub const LOOPFILTER_APPLY_WGSL: &str = include_str!("../shaders/loopfilter_apply.wgsl");
 
+/// Embedded WGSL source for Pass 5c (bit-exact vertical `filter8` deblocking pass).
+pub const LOOPFILTER_APPLY_VERT_WGSL: &str = include_str!("../shaders/loopfilter_apply_vert.wgsl");
+
 /// Exact CPU reference matching `shaders/loopfilter_apply.wgsl` (VP9 `filter8` horizontal edges).
 pub fn cpu_reference_lf_apply(
     plane: &[u8],
