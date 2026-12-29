@@ -20,10 +20,11 @@ Cross-platform, royalty-free VP9 encoder backend powered by **`wgpu` compute sha
 
 Verified on Google Colab `Tesla T4` (driver `580.82.07`, `wgpu 24`):
 
-- **8/8 bit-exact parity checks `OK`** against `vp9rs-core v0.2.1` (`me_sad.wgsl`, `tx8x8_quant.wgsl`, `idct8x8_add.wgsl`, `loopfilter_mask.wgsl`, `loopfilter_apply.wgsl`, fused VRAM-resident dense, fused VRAM ping-pong sparse, and full VRAM-resident `ME + res + FDCT + quant + sparse + IDCT recon`).
-- **Full fused VRAM-resident `1080p` (`ME + res + FDCT8x8 + quant + sparse + IDCT8x8 recon`):** **`3.82 ms/frame` (`261.5 fps`)**.
-- **Pass 5b `loopfilter_apply.wgsl` horizontal `filter8` (`1080p`):** **`3.20 ms/frame` (`312.3 fps`)**, **`65,536/65,536`** pixels bit-exact.
-- **Chroma UV `960x540` (`tx8x8_quant.wgsl`):** **`1.92 ms/frame` (`520.0 fps`)**.
+- **9/9 bit-exact parity checks `OK`** against `vp9rs-core v0.2.1` (`me_sad.wgsl`, `tx8x8_quant.wgsl`, `idct8x8_add.wgsl`, `loopfilter_mask.wgsl`, `loopfilter_apply.wgsl`, `loopfilter_apply_vert.wgsl` 2D `vert->horiz`, fused VRAM-resident dense, fused VRAM ping-pong sparse, and full VRAM-resident `ME + res + FDCT + quant + sparse + IDCT recon`).
+- **Full fused VRAM-resident `1080p` (`ME + res + FDCT8x8 + quant + sparse + IDCT8x8 recon`):** **`3.79 ms/frame` (`264.2 fps`)**.
+- **Pass 5c full 2D `filter8` deblocking (`loopfilter_apply_vert.wgsl` -> `loopfilter_apply.wgsl`, single submit, `1080p`):** **`3.28 ms/frame` (`305.2 fps`)**, **`65,536/65,536`** pixels bit-exact.
+- **Pass 5b `loopfilter_apply.wgsl` horizontal `filter8` (`1080p`):** **`3.29 ms/frame` (`303.7 fps`)**, **`65,536/65,536`** pixels bit-exact.
+- **Chroma UV `960x540` (`tx8x8_quant.wgsl`):** **`1.94 ms/frame` (`516.2 fps`)**.
 - **Real moving `1080p` (`q=96`, 30 frames):** **`6.92 ms/frame` (`144.5 fps`)** with **`98.3%` zero coefficients** (`35,071 / 2,073,600` non-zero) using VRAM `ref_y` ping-pong + atomic sparse readback (`<= 1 MiB`).
 - **Contract WebM verification:** `PackedFrameAnalysis` (`V9CB`, `472.5 KB/frame`) -> `encode_from_packed_analysis` -> WebM (`1.90 MB`), **`ff_err = 0`, `vpx_err = 0`**.
 
