@@ -2,8 +2,9 @@
 
 use crate::{
     pack_bytes_u32, validate_me_inputs, GpuBackendError, MeConfig, MvCandidate, IDCT8X8_ADD_WGSL,
-    LOOPFILTER_APPLY_WGSL, LOOPFILTER_MASK_WGSL, ME_SAD_WGSL, RESIDUAL_TX8X8_QUANT_SPARSE_WGSL,
-    RESIDUAL_TX8X8_QUANT_WGSL, TX8X8_QUANT_WGSL, VRAM_FULL_8X8_WGSL,
+    LOOPFILTER_APPLY_VERT_WGSL, LOOPFILTER_APPLY_WGSL, LOOPFILTER_MASK_WGSL, ME_SAD_WGSL,
+    RESIDUAL_TX8X8_QUANT_SPARSE_WGSL, RESIDUAL_TX8X8_QUANT_WGSL, TX8X8_QUANT_WGSL,
+    VRAM_FULL_8X8_WGSL,
 };
 use std::borrow::Cow;
 use wgpu::util::DeviceExt;
@@ -58,6 +59,19 @@ struct FullVramScratch {
     me_bg_ba: wgpu::BindGroup,
     full_bg_ab: wgpu::BindGroup,
     full_bg_ba: wgpu::BindGroup,
+}
+
+struct Lf2dScratch {
+    width: u32,
+    height: u32,
+    stride: u32,
+    params_buf: wgpu::Buffer,
+    src_buf: wgpu::Buffer,
+    mid_buf: wgpu::Buffer,
+    dst_buf: wgpu::Buffer,
+    staging_buf: wgpu::Buffer,
+    vert_bg: wgpu::BindGroup,
+    horiz_bg: wgpu::BindGroup,
 }
 
 struct LfApplyScratch {
@@ -157,6 +171,8 @@ pub struct WgpuContext {
     full_bgl: wgpu::BindGroupLayout,
     lf_apply_pipeline: wgpu::ComputePipeline,
     lf_apply_bgl: wgpu::BindGroupLayout,
+    lf_vert_pipeline: wgpu::ComputePipeline,
+    lf_2d_scratch: Option<Lf2dScratch>,
     me_scratch: Option<MeScratch>,
     tx_scratch: Option<TxScratch>,
     lf_scratch: Option<LfScratch>,
@@ -454,6 +470,20 @@ impl WgpuContext {
             cache: None,
         });
 
+        // Pass 5c: Bit-exact vertical filter8 deblocking (reuses lf_apply_bgl)
+        let lf_vert_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("loopfilter_apply_vert.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(LOOPFILTER_APPLY_VERT_WGSL)),
+        });
+        let lf_vert_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("lf_vert pipeline"),
+            layout: Some(&lf_apply_pl),
+            module: &lf_vert_shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
         Ok(Self {
             adapter_name: info.name,
             backend: format!("{:?}", info.backend),
@@ -475,6 +505,8 @@ impl WgpuContext {
             full_bgl,
             lf_apply_pipeline,
             lf_apply_bgl,
+            lf_vert_pipeline,
+            lf_2d_scratch: None,
             me_scratch: None,
             tx_scratch: None,
             lf_scratch: None,
@@ -2050,6 +2082,165 @@ impl WgpuContext {
             pass.set_pipeline(&self.lf_apply_pipeline);
             pass.set_bind_group(0, &s.bg, &[]);
             pass.dispatch_workgroups(total_edges.div_ceil(64), 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&s.dst_buf, 0, &s.staging_buf, 0, out_byte_len);
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = s.staging_buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        rx.recv()
+            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
+            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
+
+        let data = slice.get_mapped_range();
+        let out = data[..plane.len()].to_vec();
+        drop(data);
+        s.staging_buf.unmap();
+        Ok(out)
+    }
+
+    /// Runs full 2D VP9 `filter8` deblocking (`vertical -> horizontal`) in ONE GPU submit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_lf_2d(
+        &mut self,
+        plane: &[u8],
+        width: u32,
+        height: u32,
+        stride: u32,
+        lim: u8,
+        mblim: u16,
+        hev_thr: u8,
+    ) -> Result<Vec<u8>, GpuBackendError> {
+        validate_me_inputs(plane, plane, width, height, stride)?;
+        let blocks_x = width / 8;
+        let blocks_y = height / 8;
+        let total_edges = blocks_x * blocks_y;
+        let out_byte_len = (stride as u64) * (height as u64);
+        let params: [u32; 8] = [
+            width,
+            height,
+            stride,
+            blocks_x,
+            blocks_y,
+            u32::from(lim),
+            u32::from(mblim),
+            u32::from(hev_thr),
+        ];
+        let params_bytes = u32_slice_to_le_bytes(&params);
+        let plane_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(plane));
+
+        let need_alloc = !matches!(
+            &self.lf_2d_scratch,
+            Some(s) if s.width == width && s.height == height && s.stride == stride
+        );
+        if need_alloc {
+            let params_buf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("lf2d params"),
+                    contents: &params_bytes,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                });
+            let src_buf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("lf2d src"),
+                    contents: &plane_bytes,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                });
+            let mid_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("lf2d mid"),
+                size: out_byte_len,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            let dst_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("lf2d dst"),
+                size: out_byte_len,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let staging_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("lf2d staging"),
+                size: out_byte_len,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let vert_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("lf2d vert bg"),
+                layout: &self.lf_apply_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: src_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: mid_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            let horiz_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("lf2d horiz bg"),
+                layout: &self.lf_apply_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: mid_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: dst_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            self.lf_2d_scratch = Some(Lf2dScratch {
+                width,
+                height,
+                stride,
+                params_buf,
+                src_buf,
+                mid_buf,
+                dst_buf,
+                staging_buf,
+                vert_bg,
+                horiz_bg,
+            });
+        } else if let Some(s) = &self.lf_2d_scratch {
+            self.queue.write_buffer(&s.params_buf, 0, &params_bytes);
+            self.queue.write_buffer(&s.src_buf, 0, &plane_bytes);
+        }
+
+        let s = self.lf_2d_scratch.as_ref().expect("lf_2d_scratch init");
+        let groups = total_edges.div_ceil(64);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("lf2d encoder"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("lf2d vert+horiz pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.lf_vert_pipeline);
+            pass.set_bind_group(0, &s.vert_bg, &[]);
+            pass.dispatch_workgroups(groups, 1, 1);
+            pass.set_pipeline(&self.lf_apply_pipeline);
+            pass.set_bind_group(0, &s.horiz_bg, &[]);
+            pass.dispatch_workgroups(groups, 1, 1);
         }
         encoder.copy_buffer_to_buffer(&s.dst_buf, 0, &s.staging_buf, 0, out_byte_len);
         self.queue.submit(Some(encoder.finish()));

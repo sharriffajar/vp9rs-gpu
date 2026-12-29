@@ -3,8 +3,8 @@
 use std::time::Instant;
 use vp9rs_gpu::wgpu_backend::WgpuContext;
 use vp9rs_gpu::{
-    cpu_reference_idct8x8_add, cpu_reference_lf_apply, cpu_reference_lf_mask,
-    cpu_reference_me_grid, cpu_reference_tx8x8_quant, MeConfig,
+    cpu_reference_idct8x8_add, cpu_reference_lf_apply, cpu_reference_lf_apply_vert,
+    cpu_reference_lf_mask, cpu_reference_me_grid, cpu_reference_tx8x8_quant, MeConfig,
 };
 
 fn main() {
@@ -285,5 +285,29 @@ fn main() {
     println!(
         "lf_apply_horiz8_1080p={lfa_ms:.2}ms ({:.1} fps)",
         1000.0 / lfa_ms
+    );
+
+    // 8. Full 2D filter8 deblocking (vertical -> horizontal) in ONE GPU submit
+    let cpu_lf_vert = cpu_reference_lf_apply_vert(&cur_p, pw, ph, pw, 16, 48, 1);
+    let cpu_lf_2d = cpu_reference_lf_apply(&cpu_lf_vert, pw, ph, pw, 16, 48, 1);
+    let gpu_lf_2d = ctx
+        .compute_lf_2d(&cur_p, pw, ph, pw, 16, 48, 1)
+        .expect("gpu lf_2d");
+    assert_eq!(cpu_lf_2d, gpu_lf_2d, "Pass 5c 2D loopfilter mismatch!");
+    println!("parity_pass5c_lf_2d=OK pixels={}", gpu_lf_2d.len());
+
+    let _ = ctx
+        .compute_lf_2d(&cur_hd, w, h, w, 16, 48, 1)
+        .expect("lf2d warmup");
+    let t_lf2d = Instant::now();
+    for _ in 0..iters {
+        let _ = ctx
+            .compute_lf_2d(&cur_hd, w, h, w, 16, 48, 1)
+            .expect("lf2d bench");
+    }
+    let lf2d_ms = t_lf2d.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+    println!(
+        "lf_apply_2d_1080p={lf2d_ms:.2}ms ({:.1} fps, vert+horiz single submit)",
+        1000.0 / lf2d_ms
     );
 }
