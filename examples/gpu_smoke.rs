@@ -1,18 +1,16 @@
-//! Smoke + bit-exact parity + timing test for `vp9rs-gpu` on a real GPU (e.g. Colab CLI).
-//!
-//! Run with: `cargo run --release --features gpu --example gpu_smoke`
+//! Bit-exact parity + end-to-end 1080p benchmark for Passes 2, 4, and 5 on a real GPU.
 
 use std::time::Instant;
 use vp9rs_gpu::wgpu_backend::WgpuContext;
-use vp9rs_gpu::{cpu_reference_me_grid, MeConfig};
+use vp9rs_gpu::{
+    cpu_reference_lf_mask, cpu_reference_me_grid, cpu_reference_tx8x8_quant, MeConfig,
+};
 
 fn main() {
-    let ctx = WgpuContext::new().expect("failed to initialize wgpu context");
+    let mut ctx = WgpuContext::new().expect("failed to initialize wgpu context");
     println!("adapter={} backend={}", ctx.adapter_name, ctx.backend);
 
-    let cfg = MeConfig { search_range: 8 };
-
-    // 1. Parity test (256x256 synthetic shifted frame)
+    // 1. Parity checks at 256x256
     let (pw, ph) = (256u32, 256u32);
     let mut ref_p = vec![0u8; (pw * ph) as usize];
     for y in 0..ph {
@@ -28,45 +26,84 @@ fn main() {
             cur_p[(y * pw + x) as usize] = ref_p[(sy * pw + sx) as usize];
         }
     }
+    let cfg = MeConfig { search_range: 8 };
     let cpu_mvs = cpu_reference_me_grid(&cur_p, &ref_p, pw, ph, pw, cfg).expect("cpu me");
     let gpu_mvs = ctx
         .compute_me_grid(&cur_p, &ref_p, pw, ph, pw, cfg)
         .expect("gpu me");
-    assert_eq!(
-        cpu_mvs, gpu_mvs,
-        "GPU ME output diverged from CPU reference!"
-    );
-    println!("parity_256x256=OK blocks={}", gpu_mvs.len());
+    assert_eq!(cpu_mvs, gpu_mvs, "Pass 2 ME parity mismatch!");
+    println!("parity_pass2_me=OK blocks={}", gpu_mvs.len());
 
-    // 2. 1080p end-to-end upload + compute + readback timing (10 iterations)
+    let mut res = vec![0i32; 1024 * 64];
+    for (i, v) in res.iter_mut().enumerate() {
+        *v = ((i as i32 * 37) % 255) - 127;
+    }
+    let cpu_tx = cpu_reference_tx8x8_quant(&res, 96);
+    let gpu_tx = ctx.compute_tx8x8_quant(&res, 96).expect("gpu tx");
+    assert_eq!(cpu_tx, gpu_tx, "Pass 4 TX8x8+quant parity mismatch!");
+    println!("parity_pass4_tx8x8=OK blocks={}", res.len() / 64);
+
+    let cpu_lf = cpu_reference_lf_mask(&cur_p, pw, ph, pw, 16, 48);
+    let gpu_lf = ctx
+        .compute_lf_mask(&cur_p, pw, ph, pw, 16, 48)
+        .expect("gpu lf");
+    assert_eq!(cpu_lf, gpu_lf, "Pass 5 LF mask parity mismatch!");
+    println!("parity_pass5_lf_mask=OK edges={}", gpu_lf.len());
+
+    // 2. 1080p end-to-end timings with persistent buffer reuse (upload + compute + readback)
     let (w, h) = (1920u32, 1080u32);
     let mut ref_hd = vec![0u8; (w * h) as usize];
-    for y in 0..h {
-        for x in 0..w {
-            ref_hd[(y * w + x) as usize] = ((x * 5 + y * 11) & 0xFF) as u8;
-        }
-    }
     let mut cur_hd = vec![0u8; (w * h) as usize];
     for y in 0..h {
         for x in 0..w {
+            ref_hd[(y * w + x) as usize] = ((x * 5 + y * 11) & 0xFF) as u8;
             let sy = (y as i32 + 4).clamp(0, h as i32 - 1) as u32;
             let sx = (x as i32 - 2).clamp(0, w as i32 - 1) as u32;
-            cur_hd[(y * w + x) as usize] = ref_hd[(sy * w + sx) as usize];
+            cur_hd[(y * w + x) as usize] = ((sx * 5 + sy * 11) & 0xFF) as u8;
         }
     }
-    // Warmup
+    let total_blocks = ((w / 8) * (h / 8)) as usize;
+    let res_hd: Vec<i32> = (0..(total_blocks * 64))
+        .map(|i| ((i as i32 * 29) % 255) - 127)
+        .collect();
+
+    // Warmup allocates reusable scratch buffers once.
     let _ = ctx
         .compute_me_grid(&cur_hd, &ref_hd, w, h, w, cfg)
-        .expect("warmup");
+        .expect("me warmup");
+    let _ = ctx.compute_tx8x8_quant(&res_hd, 96).expect("tx warmup");
+    let _ = ctx
+        .compute_lf_mask(&cur_hd, w, h, w, 16, 48)
+        .expect("lf warmup");
+
     let iters = 10u32;
     let t0 = Instant::now();
     for _ in 0..iters {
         let _ = ctx
             .compute_me_grid(&cur_hd, &ref_hd, w, h, w, cfg)
-            .expect("bench");
+            .expect("me");
     }
-    let elapsed = t0.elapsed();
-    let ms_per_frame = elapsed.as_secs_f64() * 1000.0 / f64::from(iters);
-    let fps = 1000.0 / ms_per_frame;
-    println!("me_1080p_avg={ms_per_frame:.2}ms ({fps:.1} fps, includes upload+compute+readback)");
+    let me_ms = t0.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+
+    let t1 = Instant::now();
+    for _ in 0..iters {
+        let _ = ctx.compute_tx8x8_quant(&res_hd, 96).expect("tx");
+    }
+    let tx_ms = t1.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+
+    let t2 = Instant::now();
+    for _ in 0..iters {
+        let _ = ctx.compute_lf_mask(&cur_hd, w, h, w, 16, 48).expect("lf");
+    }
+    let lf_ms = t2.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+
+    println!("me_1080p_reused={me_ms:.2}ms ({:.1} fps)", 1000.0 / me_ms);
+    println!(
+        "tx8x8_1080p_reused={tx_ms:.2}ms ({:.1} fps)",
+        1000.0 / tx_ms
+    );
+    println!(
+        "lf_mask_1080p_reused={lf_ms:.2}ms ({:.1} fps)",
+        1000.0 / lf_ms
+    );
 }

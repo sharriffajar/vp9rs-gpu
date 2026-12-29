@@ -17,8 +17,91 @@ pub use vp9rs_core::backend::{
 /// Embedded WGSL source for Pass 2 (8x8 block SAD motion estimation).
 pub const ME_SAD_WGSL: &str = include_str!("../shaders/me_sad.wgsl");
 
+/// Embedded WGSL source for Pass 4 (bit-exact 8x8 FDCT + quantize).
+pub const TX8X8_QUANT_WGSL: &str = include_str!("../shaders/tx8x8_quant.wgsl");
+
 /// Embedded WGSL source for Pass 5 (8-pixel horizontal loop filter edge mask).
 pub const LOOPFILTER_MASK_WGSL: &str = include_str!("../shaders/loopfilter_mask.wgsl");
+
+/// Exact CPU reference matching `shaders/tx8x8_quant.wgsl` (`vp9rs_core::encoder::fdct8x8` + quant).
+pub fn cpu_reference_tx8x8_quant(residuals: &[i32], q_idx: u8) -> Vec<i32> {
+    let dc_q = i32::from(vp9rs_core::tables::DC_QLOOKUP[usize::from(q_idx)]);
+    let ac_q = i32::from(vp9rs_core::tables::AC_QLOOKUP[usize::from(q_idx)]);
+    let dc_bias = dc_q >> 1;
+    let ac_bias = (ac_q * 3) >> 3;
+    let mut out = vec![0i32; residuals.len()];
+    for (blk_in, blk_out) in residuals
+        .as_chunks::<64>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<64>().0.iter_mut())
+    {
+        let mut r16 = [0i16; 64];
+        for i in 0..64 {
+            r16[i] = blk_in[i] as i16;
+        }
+        let dct = vp9rs_core::encoder::fdct8x8(&r16);
+        for i in 0..64 {
+            let (q, bias) = if i == 0 {
+                (dc_q, dc_bias)
+            } else {
+                (ac_q, ac_bias)
+            };
+            let c = dct[i];
+            let mag = (c.abs() + bias) / q;
+            blk_out[i] = if c < 0 { -mag } else { mag };
+        }
+    }
+    out
+}
+
+/// Exact CPU reference matching `shaders/loopfilter_mask.wgsl`.
+pub fn cpu_reference_lf_mask(
+    plane: &[u8],
+    width: u32,
+    height: u32,
+    stride: u32,
+    lim: u8,
+    mblim: u16,
+) -> Vec<u32> {
+    let bx_count = (width / 8) as usize;
+    let by_count = (height / 8) as usize;
+    let s = stride as usize;
+    let mut out = vec![0u32; bx_count * by_count];
+    for by in 0..by_count {
+        let y = by * 8;
+        if y < 4 || y + 3 >= height as usize {
+            continue;
+        }
+        for bx in 0..bx_count {
+            let x0 = bx * 8;
+            let mut mask = 0u32;
+            for i in 0..8 {
+                let x = x0 + i;
+                let p3 = i32::from(plane[(y - 4) * s + x]);
+                let p2 = i32::from(plane[(y - 3) * s + x]);
+                let p1 = i32::from(plane[(y - 2) * s + x]);
+                let p0 = i32::from(plane[(y - 1) * s + x]);
+                let q0 = i32::from(plane[y * s + x]);
+                let q1 = i32::from(plane[(y + 1) * s + x]);
+                let q2 = i32::from(plane[(y + 2) * s + x]);
+                let q3 = i32::from(plane[(y + 3) * s + x]);
+                let ok = (p3 - p2).abs() <= i32::from(lim)
+                    && (p2 - p1).abs() <= i32::from(lim)
+                    && (p1 - p0).abs() <= i32::from(lim)
+                    && (q3 - q2).abs() <= i32::from(lim)
+                    && (q2 - q1).abs() <= i32::from(lim)
+                    && (q1 - q0).abs() <= i32::from(lim)
+                    && ((p0 - q0).abs() * 2 + ((p1 - q1).abs() >> 1)) <= i32::from(mblim);
+                if ok {
+                    mask |= 1 << i;
+                }
+            }
+            out[by * bx_count + bx] = mask;
+        }
+    }
+    out
+}
 
 /// Result of an 8x8 block motion search (`dy_px`, `dx_px`, `sad`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

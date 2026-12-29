@@ -1,12 +1,45 @@
-//! `wgpu` compute execution backend for `vp9rs-gpu`.
+//! `wgpu` compute execution backend for `vp9rs-gpu` with persistent buffer reuse.
 
 use crate::{
-    pack_bytes_u32, validate_me_inputs, GpuBackendError, MeConfig, MvCandidate, ME_SAD_WGSL,
+    pack_bytes_u32, validate_me_inputs, GpuBackendError, MeConfig, MvCandidate,
+    LOOPFILTER_MASK_WGSL, ME_SAD_WGSL, TX8X8_QUANT_WGSL,
 };
 use std::borrow::Cow;
 use wgpu::util::DeviceExt;
 
-/// Holds an active `wgpu` device, queue, and compiled Pass 2 ME compute pipeline.
+struct MeScratch {
+    width: u32,
+    height: u32,
+    stride: u32,
+    params_buf: wgpu::Buffer,
+    cur_buf: wgpu::Buffer,
+    ref_buf: wgpu::Buffer,
+    out_buf: wgpu::Buffer,
+    staging_buf: wgpu::Buffer,
+    bg: wgpu::BindGroup,
+}
+
+struct TxScratch {
+    total_blocks: u32,
+    params_buf: wgpu::Buffer,
+    res_buf: wgpu::Buffer,
+    out_buf: wgpu::Buffer,
+    staging_buf: wgpu::Buffer,
+    bg: wgpu::BindGroup,
+}
+
+struct LfScratch {
+    width: u32,
+    height: u32,
+    stride: u32,
+    params_buf: wgpu::Buffer,
+    plane_buf: wgpu::Buffer,
+    out_buf: wgpu::Buffer,
+    staging_buf: wgpu::Buffer,
+    bg: wgpu::BindGroup,
+}
+
+/// Holds an active `wgpu` device, queue, compiled compute pipelines, and reusable scratch buffers.
 pub struct WgpuContext {
     pub adapter_name: String,
     pub backend: String,
@@ -14,10 +47,46 @@ pub struct WgpuContext {
     queue: wgpu::Queue,
     me_pipeline: wgpu::ComputePipeline,
     me_bgl: wgpu::BindGroupLayout,
+    tx_pipeline: wgpu::ComputePipeline,
+    tx_bgl: wgpu::BindGroupLayout,
+    lf_pipeline: wgpu::ComputePipeline,
+    lf_bgl: wgpu::BindGroupLayout,
+    me_scratch: Option<MeScratch>,
+    tx_scratch: Option<TxScratch>,
+    lf_scratch: Option<LfScratch>,
+}
+
+fn bgl_entry(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn u32_slice_to_le_bytes(words: &[u32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(words.len() * 4);
+    for &w in words {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    bytes
+}
+
+fn i32_slice_to_le_bytes(words: &[i32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(words.len() * 4);
+    for &w in words {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    bytes
 }
 
 impl WgpuContext {
-    /// Initializes a high-performance `wgpu` adapter and compiles the ME shader.
+    /// Initializes a high-performance `wgpu` adapter and compiles all compute pipelines.
     pub fn new() -> Result<Self, GpuBackendError> {
         pollster::block_on(Self::new_async())
     }
@@ -47,64 +116,83 @@ impl WgpuContext {
             .await
             .map_err(|e| GpuBackendError::DeviceError(e.to_string()))?;
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("vp9rs-gpu me_sad.wgsl"),
+        // Pass 2: ME SAD
+        let me_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("me_sad.wgsl"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(ME_SAD_WGSL)),
         });
         let me_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("vp9rs-gpu me bgl"),
+            label: Some("me bgl"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                bgl_entry(0, wgpu::BufferBindingType::Uniform),
+                bgl_entry(1, wgpu::BufferBindingType::Storage { read_only: true }),
+                bgl_entry(2, wgpu::BufferBindingType::Storage { read_only: true }),
+                bgl_entry(3, wgpu::BufferBindingType::Storage { read_only: false }),
             ],
         });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("vp9rs-gpu me pipeline layout"),
+        let me_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("me pl"),
             bind_group_layouts: &[&me_bgl],
             push_constant_ranges: &[],
         });
         let me_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("vp9rs-gpu me pipeline"),
-            layout: Some(&pl),
-            module: &shader,
+            label: Some("me pipeline"),
+            layout: Some(&me_pl),
+            module: &me_shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        // Pass 4: TX8x8 + Quant
+        let tx_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("tx8x8_quant.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(TX8X8_QUANT_WGSL)),
+        });
+        let tx_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("tx bgl"),
+            entries: &[
+                bgl_entry(0, wgpu::BufferBindingType::Uniform),
+                bgl_entry(1, wgpu::BufferBindingType::Storage { read_only: true }),
+                bgl_entry(2, wgpu::BufferBindingType::Storage { read_only: false }),
+            ],
+        });
+        let tx_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("tx pl"),
+            bind_group_layouts: &[&tx_bgl],
+            push_constant_ranges: &[],
+        });
+        let tx_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("tx pipeline"),
+            layout: Some(&tx_pl),
+            module: &tx_shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        // Pass 5: Loopfilter Mask
+        let lf_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("loopfilter_mask.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(LOOPFILTER_MASK_WGSL)),
+        });
+        let lf_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("lf bgl"),
+            entries: &[
+                bgl_entry(0, wgpu::BufferBindingType::Uniform),
+                bgl_entry(1, wgpu::BufferBindingType::Storage { read_only: true }),
+                bgl_entry(2, wgpu::BufferBindingType::Storage { read_only: false }),
+            ],
+        });
+        let lf_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("lf pl"),
+            bind_group_layouts: &[&lf_bgl],
+            push_constant_ranges: &[],
+        });
+        let lf_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("lf pipeline"),
+            layout: Some(&lf_pl),
+            module: &lf_shader,
             entry_point: Some("main"),
             compilation_options: Default::default(),
             cache: None,
@@ -117,12 +205,19 @@ impl WgpuContext {
             queue,
             me_pipeline,
             me_bgl,
+            tx_pipeline,
+            tx_bgl,
+            lf_pipeline,
+            lf_bgl,
+            me_scratch: None,
+            tx_scratch: None,
+            lf_scratch: None,
         })
     }
 
-    /// Runs Pass 2 (`me_sad.wgsl`) on the GPU and returns per-8x8-block `(dy, dx, sad)`.
+    /// Runs Pass 2 (`me_sad.wgsl`) with reusable GPU buffers and returns per-8x8-block MVs.
     pub fn compute_me_grid(
-        &self,
+        &mut self,
         cur_y: &[u8],
         ref_y: &[u8],
         width: u32,
@@ -134,6 +229,7 @@ impl WgpuContext {
         let blocks_x = width / 8;
         let blocks_y = height / 8;
         let total_blocks = blocks_x * blocks_y;
+        let out_byte_len = (total_blocks as u64) * 8;
 
         let params: [u32; 8] = [
             width,
@@ -145,71 +241,88 @@ impl WgpuContext {
             0,
             0,
         ];
-        let params_bytes: Vec<u8> = params.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let cur_words = pack_bytes_u32(cur_y);
-        let ref_words = pack_bytes_u32(ref_y);
-        let cur_bytes: Vec<u8> = cur_words.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let ref_bytes: Vec<u8> = ref_words.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let params_bytes = u32_slice_to_le_bytes(&params);
+        let cur_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(cur_y));
+        let ref_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(ref_y));
 
-        let params_buf = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("me params"),
-                contents: &params_bytes,
-                usage: wgpu::BufferUsages::UNIFORM,
+        let need_alloc = !matches!(
+            &self.me_scratch,
+            Some(s) if s.width == width && s.height == height && s.stride == stride
+        );
+        if need_alloc {
+            let params_buf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("me params"),
+                    contents: &params_bytes,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                });
+            let cur_buf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("me cur_y"),
+                    contents: &cur_bytes,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                });
+            let ref_buf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("me ref_y"),
+                    contents: &ref_bytes,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                });
+            let out_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("me out_mv"),
+                size: out_byte_len,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
             });
-        let cur_buf = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("me cur_y"),
-                contents: &cur_bytes,
-                usage: wgpu::BufferUsages::STORAGE,
+            let staging_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("me staging"),
+                size: out_byte_len,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
             });
-        let ref_buf = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("me ref_y"),
-                contents: &ref_bytes,
-                usage: wgpu::BufferUsages::STORAGE,
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("me bg"),
+                layout: &self.me_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: cur_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: ref_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: out_buf.as_entire_binding(),
+                    },
+                ],
             });
+            self.me_scratch = Some(MeScratch {
+                width,
+                height,
+                stride,
+                params_buf,
+                cur_buf,
+                ref_buf,
+                out_buf,
+                staging_buf,
+                bg,
+            });
+        } else if let Some(s) = &self.me_scratch {
+            self.queue.write_buffer(&s.params_buf, 0, &params_bytes);
+            self.queue.write_buffer(&s.cur_buf, 0, &cur_bytes);
+            self.queue.write_buffer(&s.ref_buf, 0, &ref_bytes);
+        }
 
-        let out_byte_len = (total_blocks as u64) * 8;
-        let out_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("me out_mv"),
-            size: out_byte_len,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let staging_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("me staging"),
-            size: out_byte_len,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("me bg"),
-            layout: &self.me_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: params_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: cur_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: ref_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: out_buf.as_entire_binding(),
-                },
-            ],
-        });
-
+        let s = self.me_scratch.as_ref().expect("me_scratch initialized");
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -221,14 +334,13 @@ impl WgpuContext {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.me_pipeline);
-            pass.set_bind_group(0, &bg, &[]);
-            let groups = total_blocks.div_ceil(64);
-            pass.dispatch_workgroups(groups, 1, 1);
+            pass.set_bind_group(0, &s.bg, &[]);
+            pass.dispatch_workgroups(total_blocks.div_ceil(64), 1, 1);
         }
-        encoder.copy_buffer_to_buffer(&out_buf, 0, &staging_buf, 0, out_byte_len);
+        encoder.copy_buffer_to_buffer(&s.out_buf, 0, &s.staging_buf, 0, out_byte_len);
         self.queue.submit(Some(encoder.finish()));
 
-        let slice = staging_buf.slice(..);
+        let slice = s.staging_buf.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
@@ -246,7 +358,262 @@ impl WgpuContext {
             out.push(MvCandidate::from_gpu_words(packed_mv, sad));
         }
         drop(data);
-        staging_buf.unmap();
+        s.staging_buf.unmap();
+        Ok(out)
+    }
+
+    /// Runs Pass 4 (`tx8x8_quant.wgsl`) with reusable GPU buffers (bit-exact vs `fdct8x8` + quant).
+    pub fn compute_tx8x8_quant(
+        &mut self,
+        residuals: &[i32],
+        q_idx: u8,
+    ) -> Result<Vec<i32>, GpuBackendError> {
+        if residuals.is_empty() || residuals.len() % 64 != 0 {
+            return Err(GpuBackendError::InvalidDimensions(
+                "residuals length must be a positive multiple of 64".to_owned(),
+            ));
+        }
+        let total_blocks = (residuals.len() / 64) as u32;
+        let dc_q = i32::from(vp9rs_core::tables::DC_QLOOKUP[usize::from(q_idx)]);
+        let ac_q = i32::from(vp9rs_core::tables::AC_QLOOKUP[usize::from(q_idx)]);
+        let params: [i32; 8] = [
+            total_blocks as i32,
+            dc_q,
+            ac_q,
+            dc_q >> 1,
+            (ac_q * 3) >> 3,
+            0,
+            0,
+            0,
+        ];
+        let params_bytes = i32_slice_to_le_bytes(&params);
+        let res_bytes = i32_slice_to_le_bytes(residuals);
+        let out_byte_len = (residuals.len() as u64) * 4;
+
+        let need_alloc = !matches!(&self.tx_scratch, Some(s) if s.total_blocks == total_blocks);
+        if need_alloc {
+            let params_buf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("tx params"),
+                    contents: &params_bytes,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                });
+            let res_buf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("tx res"),
+                    contents: &res_bytes,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                });
+            let out_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("tx out"),
+                size: out_byte_len,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let staging_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("tx staging"),
+                size: out_byte_len,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("tx bg"),
+                layout: &self.tx_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: res_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: out_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            self.tx_scratch = Some(TxScratch {
+                total_blocks,
+                params_buf,
+                res_buf,
+                out_buf,
+                staging_buf,
+                bg,
+            });
+        } else if let Some(s) = &self.tx_scratch {
+            self.queue.write_buffer(&s.params_buf, 0, &params_bytes);
+            self.queue.write_buffer(&s.res_buf, 0, &res_bytes);
+        }
+
+        let s = self.tx_scratch.as_ref().expect("tx_scratch initialized");
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("tx encoder"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("tx pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.tx_pipeline);
+            pass.set_bind_group(0, &s.bg, &[]);
+            pass.dispatch_workgroups(total_blocks.div_ceil(64), 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&s.out_buf, 0, &s.staging_buf, 0, out_byte_len);
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = s.staging_buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        rx.recv()
+            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
+            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
+
+        let data = slice.get_mapped_range();
+        let mut out = Vec::with_capacity(residuals.len());
+        for chunk in data.chunks_exact(4) {
+            out.push(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        drop(data);
+        s.staging_buf.unmap();
+        Ok(out)
+    }
+
+    /// Runs Pass 5 (`loopfilter_mask.wgsl`) with reusable GPU buffers.
+    pub fn compute_lf_mask(
+        &mut self,
+        plane: &[u8],
+        width: u32,
+        height: u32,
+        stride: u32,
+        lim: u8,
+        mblim: u16,
+    ) -> Result<Vec<u32>, GpuBackendError> {
+        validate_me_inputs(plane, plane, width, height, stride)?;
+        let blocks_x = width / 8;
+        let blocks_y = height / 8;
+        let total_edges = blocks_x * blocks_y;
+        let out_byte_len = (total_edges as u64) * 4;
+        let params: [u32; 8] = [
+            width,
+            height,
+            stride,
+            blocks_x,
+            blocks_y,
+            u32::from(lim),
+            u32::from(mblim),
+            0,
+        ];
+        let params_bytes = u32_slice_to_le_bytes(&params);
+        let plane_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(plane));
+
+        let need_alloc = !matches!(
+            &self.lf_scratch,
+            Some(s) if s.width == width && s.height == height && s.stride == stride
+        );
+        if need_alloc {
+            let params_buf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("lf params"),
+                    contents: &params_bytes,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                });
+            let plane_buf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("lf plane"),
+                    contents: &plane_bytes,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                });
+            let out_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("lf out"),
+                size: out_byte_len,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let staging_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("lf staging"),
+                size: out_byte_len,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("lf bg"),
+                layout: &self.lf_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: plane_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: out_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            self.lf_scratch = Some(LfScratch {
+                width,
+                height,
+                stride,
+                params_buf,
+                plane_buf,
+                out_buf,
+                staging_buf,
+                bg,
+            });
+        } else if let Some(s) = &self.lf_scratch {
+            self.queue.write_buffer(&s.params_buf, 0, &params_bytes);
+            self.queue.write_buffer(&s.plane_buf, 0, &plane_bytes);
+        }
+
+        let s = self.lf_scratch.as_ref().expect("lf_scratch initialized");
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("lf encoder"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("lf pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.lf_pipeline);
+            pass.set_bind_group(0, &s.bg, &[]);
+            pass.dispatch_workgroups(total_edges.div_ceil(64), 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&s.out_buf, 0, &s.staging_buf, 0, out_byte_len);
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = s.staging_buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        rx.recv()
+            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
+            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
+
+        let data = slice.get_mapped_range();
+        let mut out = Vec::with_capacity(total_edges as usize);
+        for chunk in data.chunks_exact(4) {
+            out.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        drop(data);
+        s.staging_buf.unmap();
         Ok(out)
     }
 }
