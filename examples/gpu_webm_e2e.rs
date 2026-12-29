@@ -154,8 +154,8 @@ fn main() {
     // Seed GPU reference planes with the EXACT reconstructed keyframe (zero open-loop drift!).
     ctx.push_full_vram_ref(&kf_rec.y, w, h, w)
         .expect("push full vram ref");
-    ctx.push_chroma_sparse_ref(&kf_rec.u, &kf_rec.v, uv_w, uv_h, uv_w, luma_bx)
-        .expect("push chroma ref");
+    ctx.push_chroma_full_ref(&kf_rec.u, &kf_rec.v, uv_w, uv_h, uv_w, luma_bx)
+        .expect("push chroma full ref");
 
     let mut direct_frames: Vec<WebmFrame> = Vec::with_capacity(num_frames as usize);
     direct_frames.push(WebmFrame {
@@ -185,8 +185,8 @@ fn main() {
 
         let tc = Instant::now();
         let chroma_res = ctx
-            .run_chroma_sparse_next(&frame.u, &frame.v, uv_w, uv_h, uv_w, luma_bx, q_idx)
-            .expect("gpu chroma sparse uv");
+            .run_chroma_full_next(&frame.u, &frame.v, uv_w, uv_h, uv_w, luma_bx, q_idx)
+            .expect("gpu chroma full uv");
         gpu_chroma_secs += tc.elapsed().as_secs_f64();
         chroma_nz_sum += u64::from(chroma_res.total_nz);
 

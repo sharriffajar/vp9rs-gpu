@@ -165,6 +165,28 @@ pub struct SparseChromaFrame {
     pub v_entries: Vec<(u32, i32)>,
 }
 
+struct ChromaFullScratch {
+    uv_w: u32,
+    uv_h: u32,
+    uv_stride: u32,
+    luma_blocks_x: u32,
+    flip: bool,
+    u_params_buf: wgpu::Buffer,
+    v_params_buf: wgpu::Buffer,
+    u_slot_a: wgpu::Buffer,
+    v_slot_a: wgpu::Buffer,
+    u_slot_b: wgpu::Buffer,
+    v_slot_b: wgpu::Buffer,
+    count_buf: wgpu::Buffer,
+    sparse_buf: wgpu::Buffer,
+    count_staging: wgpu::Buffer,
+    sparse_staging: wgpu::Buffer,
+    u_bg_ab: wgpu::BindGroup,
+    u_bg_ba: wgpu::BindGroup,
+    v_bg_ab: wgpu::BindGroup,
+    v_bg_ba: wgpu::BindGroup,
+}
+
 struct ChromaSparseScratch {
     uv_w: u32,
     uv_h: u32,
@@ -218,6 +240,8 @@ pub struct WgpuContext {
     lf_vert_pipeline: wgpu::ComputePipeline,
     chroma_sparse_pipeline: wgpu::ComputePipeline,
     chroma_sparse_scratch: Option<ChromaSparseScratch>,
+    chroma_full_pipeline: wgpu::ComputePipeline,
+    chroma_full_scratch: Option<ChromaFullScratch>,
     lf_2d_scratch: Option<Lf2dScratch>,
     me_scratch: Option<MeScratch>,
     tx_scratch: Option<TxScratch>,
@@ -550,6 +574,26 @@ impl WgpuContext {
                 cache: None,
             });
 
+        // Closed-loop VRAM-resident Chroma UV pipeline (reuses full_bgl)
+        let chroma_full_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("chroma_uv_full.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(crate::CHROMA_UV_FULL_WGSL)),
+        });
+        let chroma_full_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("chroma_full pl"),
+            bind_group_layouts: &[&full_bgl],
+            push_constant_ranges: &[],
+        });
+        let chroma_full_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("chroma_full pipeline"),
+                layout: Some(&chroma_full_pl),
+                module: &chroma_full_shader,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+
         Ok(Self {
             adapter_name: info.name,
             backend: format!("{:?}", info.backend),
@@ -574,6 +618,8 @@ impl WgpuContext {
             lf_vert_pipeline,
             chroma_sparse_pipeline,
             chroma_sparse_scratch: None,
+            chroma_full_pipeline,
+            chroma_full_scratch: None,
             lf_2d_scratch: None,
             me_scratch: None,
             tx_scratch: None,
@@ -2644,6 +2690,375 @@ impl WgpuContext {
         self.queue.submit(Some(encoder.finish()));
 
         // Read count first, then only the populated prefix of sparse_staging.
+        let c_slice = s.count_staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        c_slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let sp_slice = s.sparse_staging.slice(..);
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        sp_slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx2.send(res);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        rx.recv()
+            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
+            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
+        rx2.recv()
+            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
+            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
+
+        let c_data = c_slice.get_mapped_range();
+        let total_nz = u32::from_le_bytes([c_data[0], c_data[1], c_data[2], c_data[3]]);
+        drop(c_data);
+        s.count_staging.unmap();
+
+        let keep = total_nz.min(MAX_CHROMA_SPARSE) as usize;
+        let sp_data = sp_slice.get_mapped_range();
+        let mut u_entries = Vec::new();
+        let mut v_entries = Vec::new();
+        for i in 0..keep {
+            let off = i * 8;
+            let raw_idx = u32::from_le_bytes([
+                sp_data[off],
+                sp_data[off + 1],
+                sp_data[off + 2],
+                sp_data[off + 3],
+            ]);
+            let qcoeff = i32::from_le_bytes([
+                sp_data[off + 4],
+                sp_data[off + 5],
+                sp_data[off + 6],
+                sp_data[off + 7],
+            ]);
+            if (raw_idx & PLANE_V_FLAG) != 0 {
+                v_entries.push((raw_idx & !PLANE_V_FLAG, qcoeff));
+            } else {
+                u_entries.push((raw_idx, qcoeff));
+            }
+        }
+        drop(sp_data);
+        s.sparse_staging.unmap();
+
+        Ok(SparseChromaFrame {
+            total_nz,
+            u_entries,
+            v_entries,
+        })
+    }
+
+    fn ensure_chroma_full_scratch(
+        &mut self,
+        uv_w: u32,
+        uv_h: u32,
+        uv_stride: u32,
+        luma_blocks_x: u32,
+        max_sparse: u32,
+    ) -> Result<(), GpuBackendError> {
+        let luma_mv = if let Some(fs) = self.full_scratch.as_ref() {
+            &fs.mv_buf
+        } else {
+            &self
+                .sparse_scratch
+                .as_ref()
+                .ok_or_else(|| {
+                    GpuBackendError::DeviceError(
+                        "call push_full_vram_ref before chroma full pipeline".to_owned(),
+                    )
+                })?
+                .mv_buf
+        };
+
+        let needs_alloc = match &self.chroma_full_scratch {
+            Some(s) => {
+                s.uv_w != uv_w
+                    || s.uv_h != uv_h
+                    || s.uv_stride != uv_stride
+                    || s.luma_blocks_x != luma_blocks_x
+            }
+            None => true,
+        };
+        if !needs_alloc {
+            return Ok(());
+        }
+
+        let plane_words = ((uv_stride as usize) * (uv_h as usize)).div_ceil(4);
+        let plane_bytes_len = (plane_words as u64) * 4;
+        let sparse_bytes_len = (max_sparse as u64) * 8;
+        let plane_usage = wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::COPY_SRC;
+
+        let mk_params = |label| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: 48,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let mk_plane = |label| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: plane_bytes_len,
+                usage: plane_usage,
+                mapped_at_creation: false,
+            })
+        };
+
+        let u_params_buf = mk_params("chroma full u params");
+        let v_params_buf = mk_params("chroma full v params");
+        let u_slot_a = mk_plane("chroma full u slot_a");
+        let u_slot_b = mk_plane("chroma full u slot_b");
+        let u_slot_c = mk_plane("chroma full u slot_c");
+        let v_slot_a = mk_plane("chroma full v slot_a");
+        let v_slot_b = mk_plane("chroma full v slot_b");
+        let v_slot_c = mk_plane("chroma full v slot_c");
+        let count_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("chroma full count"),
+            size: 4,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let sparse_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("chroma full sparse"),
+            size: sparse_bytes_len,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let count_staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("chroma full count staging"),
+            size: 4,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let sparse_staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("chroma full sparse staging"),
+            size: sparse_bytes_len,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let mk_bg = |label,
+                     params: &wgpu::Buffer,
+                     cur: &wgpu::Buffer,
+                     refb: &wgpu::Buffer,
+                     recon: &wgpu::Buffer| {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &self.full_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: cur.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: refb.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: luma_mv.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: count_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: sparse_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: recon.as_entire_binding(),
+                    },
+                ],
+            })
+        };
+
+        let u_bg_ab = mk_bg(
+            "chroma full u ab",
+            &u_params_buf,
+            &u_slot_a,
+            &u_slot_b,
+            &u_slot_c,
+        );
+        let u_bg_ba = mk_bg(
+            "chroma full u ba",
+            &u_params_buf,
+            &u_slot_a,
+            &u_slot_c,
+            &u_slot_b,
+        );
+        let v_bg_ab = mk_bg(
+            "chroma full v ab",
+            &v_params_buf,
+            &v_slot_a,
+            &v_slot_b,
+            &v_slot_c,
+        );
+        let v_bg_ba = mk_bg(
+            "chroma full v ba",
+            &v_params_buf,
+            &v_slot_a,
+            &v_slot_c,
+            &v_slot_b,
+        );
+
+        self.chroma_full_scratch = Some(ChromaFullScratch {
+            uv_w,
+            uv_h,
+            uv_stride,
+            luma_blocks_x,
+            flip: false,
+            u_params_buf,
+            v_params_buf,
+            u_slot_a,
+            v_slot_a,
+            u_slot_b,
+            v_slot_b,
+            count_buf,
+            sparse_buf,
+            count_staging,
+            sparse_staging,
+            u_bg_ab,
+            u_bg_ba,
+            v_bg_ab,
+            v_bg_ba,
+        });
+        Ok(())
+    }
+
+    /// Seeds the closed-loop VRAM-resident reconstructed U and V reference planes.
+    pub fn push_chroma_full_ref(
+        &mut self,
+        ref_u: &[u8],
+        ref_v: &[u8],
+        uv_w: u32,
+        uv_h: u32,
+        uv_stride: u32,
+        luma_blocks_x: u32,
+    ) -> Result<(), GpuBackendError> {
+        const MAX_CHROMA_SPARSE: u32 = 65_536;
+        self.ensure_chroma_full_scratch(uv_w, uv_h, uv_stride, luma_blocks_x, MAX_CHROMA_SPARSE)?;
+        let u_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(ref_u));
+        let v_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(ref_v));
+        let s = self
+            .chroma_full_scratch
+            .as_mut()
+            .expect("chroma_full_scratch init");
+        s.flip = false; // ref in slot_b, recon written to slot_c
+        self.queue.write_buffer(&s.u_slot_b, 0, &u_bytes);
+        self.queue.write_buffer(&s.v_slot_b, 0, &v_bytes);
+        Ok(())
+    }
+
+    /// Runs closed-loop Chroma U+V (**residual + FDCT8x8 + quant + sparse + IDCT8x8 recon**)
+    /// in a single submission using non-aliasing triple buffers per plane.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_chroma_full_next(
+        &mut self,
+        cur_u: &[u8],
+        cur_v: &[u8],
+        uv_w: u32,
+        uv_h: u32,
+        uv_stride: u32,
+        luma_blocks_x: u32,
+        q_idx: u8,
+    ) -> Result<SparseChromaFrame, GpuBackendError> {
+        const MAX_CHROMA_SPARSE: u32 = 65_536;
+        const PLANE_V_FLAG: u32 = 0x8000_0000;
+        self.ensure_chroma_full_scratch(uv_w, uv_h, uv_stride, luma_blocks_x, MAX_CHROMA_SPARSE)?;
+
+        let uv_blocks_x = uv_w / 8;
+        let uv_blocks_y = uv_h / 8;
+        let total_blocks = uv_blocks_x * uv_blocks_y;
+        let dc_q = i32::from(vp9rs_core::tables::DC_QLOOKUP[usize::from(q_idx)]);
+        let ac_q = i32::from(vp9rs_core::tables::AC_QLOOKUP[usize::from(q_idx)]);
+        let dc_bias = dc_q >> 1;
+        let ac_bias = (ac_q * 3) >> 3;
+
+        let u_params: [u32; 12] = [
+            uv_w,
+            uv_h,
+            uv_stride,
+            uv_blocks_x,
+            uv_blocks_y,
+            luma_blocks_x,
+            dc_q as u32,
+            ac_q as u32,
+            dc_bias as u32,
+            ac_bias as u32,
+            MAX_CHROMA_SPARSE,
+            0,
+        ];
+        let v_params: [u32; 12] = [
+            uv_w,
+            uv_h,
+            uv_stride,
+            uv_blocks_x,
+            uv_blocks_y,
+            luma_blocks_x,
+            dc_q as u32,
+            ac_q as u32,
+            dc_bias as u32,
+            ac_bias as u32,
+            MAX_CHROMA_SPARSE,
+            PLANE_V_FLAG,
+        ];
+
+        let u_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(cur_u));
+        let v_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(cur_v));
+        let zero_count = 0u32.to_le_bytes();
+        let sparse_bytes_len = (MAX_CHROMA_SPARSE as u64) * 8;
+
+        let s = self
+            .chroma_full_scratch
+            .as_mut()
+            .expect("chroma_full_scratch init");
+        let flip = s.flip;
+        s.flip = !flip;
+
+        self.queue.write_buffer(&s.u_slot_a, 0, &u_bytes);
+        self.queue.write_buffer(&s.v_slot_a, 0, &v_bytes);
+        self.queue
+            .write_buffer(&s.u_params_buf, 0, &u32_slice_to_le_bytes(&u_params));
+        self.queue
+            .write_buffer(&s.v_params_buf, 0, &u32_slice_to_le_bytes(&v_params));
+        self.queue.write_buffer(&s.count_buf, 0, &zero_count);
+
+        let (u_bg, v_bg) = if !flip {
+            (&s.u_bg_ab, &s.v_bg_ab)
+        } else {
+            (&s.u_bg_ba, &s.v_bg_ba)
+        };
+        let groups = total_blocks.div_ceil(64);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("chroma_full encoder"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("chroma_full U+V pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.chroma_full_pipeline);
+            pass.set_bind_group(0, u_bg, &[]);
+            pass.dispatch_workgroups(groups, 1, 1);
+            pass.set_bind_group(0, v_bg, &[]);
+            pass.dispatch_workgroups(groups, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&s.count_buf, 0, &s.count_staging, 0, 4);
+        encoder.copy_buffer_to_buffer(&s.sparse_buf, 0, &s.sparse_staging, 0, sparse_bytes_len);
+        self.queue.submit(Some(encoder.finish()));
+
         let c_slice = s.count_staging.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         c_slice.map_async(wgpu::MapMode::Read, move |res| {
