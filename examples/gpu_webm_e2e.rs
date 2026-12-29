@@ -8,14 +8,15 @@
 //!    to produce a real full-color `.webm` ready for FFmpeg / `libvpx-vp9` verify.
 
 use std::env;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufWriter, Read};
 use std::time::Instant;
 use vp9rs_core::backend::{
     encode_from_analysis, encode_from_packed_analysis, AnalysisBackend, CpuAnalysisBackend,
     PackedFrameAnalysis,
 };
 use vp9rs_core::encoder::{LossyConfig, Yuv420Buf, Yuv420Frame};
-use vp9rs_core::webm::{mux_webm_vp9, WebmFrame};
+use vp9rs_core::webm::{mux_webm_vp9_into, WebmFrame};
 use vp9rs_gpu::wgpu_backend::WgpuContext;
 use vp9rs_gpu::{
     sparse_gpu_to_frame_analysis_with_scratch, AdapterScratch, ChromaUvCoeffs, MeConfig,
@@ -80,6 +81,31 @@ fn gen_moving_frame(width: u32, height: u32, t: u32) -> Yuv420Buf {
     }
 }
 
+fn load_yuv_frames(path: &str, width: u32, height: u32, max_frames: usize) -> Vec<Yuv420Buf> {
+    let y_len = (width * height) as usize;
+    let uv_len = ((width / 2) * (height / 2)) as usize;
+    let mut file = File::open(path).expect("open input yuv");
+    let mut frames = Vec::with_capacity(max_frames);
+    for _ in 0..max_frames {
+        let mut y = vec![0u8; y_len];
+        let mut u = vec![0u8; uv_len];
+        let mut v = vec![0u8; uv_len];
+        if file.read_exact(&mut y).is_err() {
+            break;
+        }
+        file.read_exact(&mut u).expect("read u plane");
+        file.read_exact(&mut v).expect("read v plane");
+        frames.push(Yuv420Buf {
+            width,
+            height,
+            y,
+            u,
+            v,
+        });
+    }
+    frames
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let out_webm = args
@@ -87,18 +113,24 @@ fn main() {
         .map(String::as_str)
         .unwrap_or("/tmp/gpu_e2e_1080p.webm");
     let num_frames: u32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(20);
+    let input_yuv = args.get(3).map(String::as_str);
     let (w, h) = (1920u32, 1080u32);
     let q_idx: u8 = 96;
     let me_cfg = MeConfig { search_range: 8 };
     let lossy_cfg = LossyConfig::new(q_idx);
 
     let mut ctx = WgpuContext::new().expect("wgpu init");
+    let frames: Vec<Yuv420Buf> = match input_yuv {
+        Some(path) => load_yuv_frames(path, w, h, num_frames as usize),
+        None => (0..num_frames).map(|t| gen_moving_frame(w, h, t)).collect(),
+    };
+    let num_frames = frames.len() as u32;
+    assert!(num_frames >= 2, "need at least 2 frames");
+    let src_label = input_yuv.unwrap_or("synthetic");
     println!(
-        "adapter={} backend={} frames={num_frames} res={w}x{h} q={q_idx}",
+        "adapter={} backend={} src={src_label} frames={num_frames} res={w}x{h} q={q_idx}",
         ctx.adapter_name, ctx.backend
     );
-
-    let frames: Vec<Yuv420Buf> = (0..num_frames).map(|t| gen_moving_frame(w, h, t)).collect();
 
     // 1. Real moving-sequence GPU sparse ping-pong -> direct adapter -> FrameAnalysis -> WebM
     let uv_w = w / 2;
@@ -194,14 +226,17 @@ fn main() {
     let sparsity_pct = (1.0 - avg_nz / dense_coeffs) * 100.0;
     let c_sparsity_pct = (1.0 - avg_c_nz / dense_c_coeffs) * 100.0;
 
-    let direct_webm = mux_webm_vp9(w, h, 30, 1, false, &direct_frames).expect("mux direct webm");
     let direct_path = out_webm.replace(".webm", "_direct_gpu.webm");
     let direct_path = if direct_path == out_webm {
         format!("{out_webm}_direct_gpu.webm")
     } else {
         direct_path
     };
-    fs::write(&direct_path, &direct_webm).expect("write direct webm");
+    {
+        let mut f = BufWriter::new(File::create(&direct_path).expect("create direct webm"));
+        mux_webm_vp9_into(w, h, 30, 1, false, &direct_frames, &mut f).expect("mux direct webm");
+    }
+    let direct_bytes = fs::metadata(&direct_path).expect("stat direct webm").len();
     println!(
         "gpu_real_motion_1080p={gpu_ms:.2}ms/frame ({:.1} fps) avg_nz={avg_nz:.0}/{} ({sparsity_pct:.1}% zeros)",
         1000.0 / gpu_ms,
@@ -213,8 +248,7 @@ fn main() {
         dense_c_coeffs as u64
     );
     println!(
-        "gpu_direct_adapter_1080p={adapt_ms:.2}ms/frame (zero-roundtrip+scratch+entropy) webm={direct_path} bytes={}",
-        direct_webm.len()
+        "gpu_direct_adapter_1080p={adapt_ms:.2}ms/frame (zero-roundtrip+scratch+entropy) webm={direct_path} bytes={direct_bytes}"
     );
 
     // 2. Reference CPU PackedFrameAnalysis (V9CB) -> encode_from_packed_analysis -> WebM mux
@@ -251,12 +285,14 @@ fn main() {
             alpha: None,
         });
     }
-    let webm_bytes = mux_webm_vp9(w, h, 30, 1, false, &webm_frames).expect("mux webm");
-    fs::write(out_webm, &webm_bytes).expect("write webm");
+    {
+        let mut f = BufWriter::new(File::create(out_webm).expect("create webm"));
+        mux_webm_vp9_into(w, h, 30, 1, false, &webm_frames, &mut f).expect("mux webm");
+    }
+    let webm_len = fs::metadata(out_webm).expect("stat webm").len();
     let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0 / inter_count;
     let avg_v9cb_kb = total_packed_bytes as f64 / f64::from(num_frames) / 1024.0;
     println!(
-        "packed_v9cb_e2e_webm={out_webm} bytes={} avg_v9cb={avg_v9cb_kb:.1}KB/frame cpu_contract={enc_ms:.2}ms/frame",
-        webm_bytes.len()
+        "packed_v9cb_e2e_webm={out_webm} bytes={webm_len} avg_v9cb={avg_v9cb_kb:.1}KB/frame cpu_contract={enc_ms:.2}ms/frame"
     );
 }
