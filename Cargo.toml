@@ -11,7 +11,7 @@ default = []
 gpu = ["dep:wgpu", "dep:pollster"]
 
 [dependencies]
-vp9rs-core = { git = "https://github.com/sharriffajar/vp9rs.git", rev = "91f23c7" }
+vp9rs-core = { git = "https://github.com/sharriffajar/vp9rs.git", tag = "v0.2.2" }
 wgpu = { version = "24", optional = true }
 pollster = { version = "0.4", optional = true }
 

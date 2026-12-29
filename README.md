@@ -1,7 +1,7 @@
 # vp9rs-gpu
 
 Status: **Active development (cross-vendor 10/10 bit-exact verified on NVIDIA Turing & AMD RDNA 2 Vulkan)**  
-License: **`AGPL-3.0-only OR LicenseRef-Commercial`** (built on [`vp9rs`](https://github.com/sharriffajar/vp9rs) `v0.2.1+`, `MIT OR Apache-2.0`).
+License: **`AGPL-3.0-only OR LicenseRef-Commercial`** (built on [`vp9rs`](https://github.com/sharriffajar/vp9rs/releases/tag/v0.2.2) `v0.2.2`, `MIT OR Apache-2.0`).
 
 ## Goal & Positioning
 
@@ -13,7 +13,7 @@ Cross-platform, royalty-free VP9 encoder backend powered by **`wgpu` compute sha
 
 ## Quick Start
 
-`vp9rs-gpu` pulls `vp9rs-core` directly from GitHub (`rev = "91f23c7"`), so it builds standalone:
+`vp9rs-gpu` pulls `vp9rs-core` directly from GitHub (`tag = "v0.2.2"`), so it builds standalone:
 
 ```bash
 git clone https://github.com/sharriffajar/vp9rs-gpu.git
