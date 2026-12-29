@@ -1,0 +1,246 @@
+//! Cross-platform `wgpu` compute VP9 encoder backend built on `vp9rs-core`.
+//!
+//! Default builds have zero GPU dependencies and expose the CPU reference
+//! parity functions plus binary packing helpers matching the WGSL compute
+//! shaders. Enable the `gpu` feature to run real `wgpu` compute passes.
+
+#![forbid(unsafe_code)]
+
+#[cfg(feature = "gpu")]
+pub mod wgpu_backend;
+
+pub use vp9rs_core::backend::{
+    encode_from_packed_analysis, BlockDecision, EntropyStateSnapshot, PackedCoeffBuffer,
+    PackedFrameAnalysis, ZeroCopyFrameDesc,
+};
+
+/// Embedded WGSL source for Pass 2 (8x8 block SAD motion estimation).
+pub const ME_SAD_WGSL: &str = include_str!("../shaders/me_sad.wgsl");
+
+/// Embedded WGSL source for Pass 5 (8-pixel horizontal loop filter edge mask).
+pub const LOOPFILTER_MASK_WGSL: &str = include_str!("../shaders/loopfilter_mask.wgsl");
+
+/// Result of an 8x8 block motion search (`dy_px`, `dx_px`, `sad`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MvCandidate {
+    pub dy: i16,
+    pub dx: i16,
+    pub sad: u32,
+}
+
+impl MvCandidate {
+    /// Unpacks a WGSL `vec2<u32>` output word (`dy | (dx << 16)`, `sad`).
+    #[inline]
+    pub const fn from_gpu_words(packed_mv: u32, sad: u32) -> Self {
+        let dy = (packed_mv & 0xFFFF) as u16 as i16;
+        let dx = ((packed_mv >> 16) & 0xFFFF) as u16 as i16;
+        Self { dy, dx, sad }
+    }
+}
+
+/// Configuration for GPU motion search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeConfig {
+    /// Even-pel symmetric search radius in luma pixels (e.g. `8` or `16`).
+    pub search_range: i32,
+}
+
+impl Default for MeConfig {
+    fn default() -> Self {
+        Self { search_range: 8 }
+    }
+}
+
+/// Errors returned by `vp9rs-gpu` operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GpuBackendError {
+    InvalidDimensions(String),
+    AdapterUnavailable,
+    DeviceError(String),
+    ReadbackError(String),
+}
+
+impl std::fmt::Display for GpuBackendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidDimensions(msg) => write!(f, "invalid dimensions: {msg}"),
+            Self::AdapterUnavailable => write!(f, "no compatible wgpu adapter found"),
+            Self::DeviceError(msg) => write!(f, "wgpu device error: {msg}"),
+            Self::ReadbackError(msg) => write!(f, "wgpu readback error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for GpuBackendError {}
+
+/// Packs a byte slice (length padded to a multiple of 4) into little-endian `u32` words.
+pub fn pack_bytes_u32(bytes: &[u8]) -> Vec<u32> {
+    let words = bytes.len().div_ceil(4);
+    let mut out = Vec::with_capacity(words);
+    for chunk in bytes.chunks(4) {
+        let mut buf = [0u8; 4];
+        buf[..chunk.len()].copy_from_slice(chunk);
+        out.push(u32::from_le_bytes(buf));
+    }
+    out
+}
+
+/// Validates that dimensions are non-zero multiples of 8 and stride is a multiple of 4.
+pub fn validate_me_inputs(
+    cur_y: &[u8],
+    ref_y: &[u8],
+    width: u32,
+    height: u32,
+    stride: u32,
+) -> Result<(), GpuBackendError> {
+    if width == 0 || height == 0 || width % 8 != 0 || height % 8 != 0 {
+        return Err(GpuBackendError::InvalidDimensions(format!(
+            "width ({width}) and height ({height}) must be non-zero multiples of 8"
+        )));
+    }
+    if stride < width || stride % 4 != 0 {
+        return Err(GpuBackendError::InvalidDimensions(format!(
+            "stride ({stride}) must be >= width ({width}) and a multiple of 4"
+        )));
+    }
+    let needed = (stride as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| GpuBackendError::InvalidDimensions("plane byte size overflow".to_owned()))?;
+    if cur_y.len() < needed || ref_y.len() < needed {
+        return Err(GpuBackendError::InvalidDimensions(format!(
+            "plane buffers too small: need {needed} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// Exact CPU reference matching `shaders/me_sad.wgsl` for bit-exact GPU parity tests.
+pub fn cpu_reference_me_grid(
+    cur_y: &[u8],
+    ref_y: &[u8],
+    width: u32,
+    height: u32,
+    stride: u32,
+    cfg: MeConfig,
+) -> Result<Vec<MvCandidate>, GpuBackendError> {
+    validate_me_inputs(cur_y, ref_y, width, height, stride)?;
+    let bx_count = (width / 8) as usize;
+    let by_count = (height / 8) as usize;
+    let s = stride as usize;
+    let max_x = width as i32 - 8;
+    let max_y = height as i32 - 8;
+    let r = cfg.search_range.max(0);
+    let mut out = Vec::with_capacity(bx_count * by_count);
+
+    let sad_8x8 = |x0: usize, y0: usize, rx0: usize, ry0: usize| -> u32 {
+        let mut sad = 0u32;
+        for row in 0..8 {
+            let co = (y0 + row) * s + x0;
+            let ro = (ry0 + row) * s + rx0;
+            for col in 0..8 {
+                sad += u32::from(cur_y[co + col].abs_diff(ref_y[ro + col]));
+            }
+        }
+        sad
+    };
+
+    for by in 0..by_count {
+        let y0 = by * 8;
+        for bx in 0..bx_count {
+            let x0 = bx * 8;
+            let mut best_sad = sad_8x8(x0, y0, x0, y0);
+            let mut best_dy = 0i32;
+            let mut best_dx = 0i32;
+            if best_sad > 0 {
+                let mut dy = -r;
+                while dy <= r {
+                    let ry = y0 as i32 + dy;
+                    if ry >= 0 && ry <= max_y {
+                        let mut dx = -r;
+                        while dx <= r {
+                            if dy != 0 || dx != 0 {
+                                let rx = x0 as i32 + dx;
+                                if rx >= 0 && rx <= max_x {
+                                    let val = sad_8x8(x0, y0, rx as usize, ry as usize);
+                                    if val < best_sad {
+                                        best_sad = val;
+                                        best_dy = dy;
+                                        best_dx = dx;
+                                    }
+                                }
+                            }
+                            dx += 2;
+                        }
+                    }
+                    dy += 2;
+                }
+            }
+            out.push(MvCandidate {
+                dy: best_dy as i16,
+                dx: best_dx as i16,
+                sad: best_sad,
+            });
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pack_and_unpack_mv_candidate() {
+        let dy: i16 = -6;
+        let dx: i16 = 14;
+        let word = (u32::from(dy as u16)) | (u32::from(dx as u16) << 16);
+        let mv = MvCandidate::from_gpu_words(word, 123);
+        assert_eq!(
+            mv,
+            MvCandidate {
+                dy: -6,
+                dx: 14,
+                sad: 123
+            }
+        );
+    }
+
+    #[test]
+    fn cpu_reference_me_recovers_exact_shift() {
+        let w = 32u32;
+        let h = 32u32;
+        let mut ref_y = vec![0u8; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                ref_y[(y * w + x) as usize] = ((x * 7 + y * 13) & 0xFF) as u8;
+            }
+        }
+        let mut cur_y = vec![0u8; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let sy = (y as i32 + 2).clamp(0, h as i32 - 1) as u32;
+                let sx = (x as i32 - 4).clamp(0, w as i32 - 1) as u32;
+                cur_y[(y * w + x) as usize] = ref_y[(sy * w + sx) as usize];
+            }
+        }
+        let mvs = cpu_reference_me_grid(&cur_y, &ref_y, w, h, w, MeConfig { search_range: 8 })
+            .expect("me grid");
+        assert_eq!(mvs.len(), 16);
+        // Interior block (bx=1, by=1) must recover exact shift (dy=+2, dx=-4, sad=0).
+        assert_eq!(
+            mvs[5],
+            MvCandidate {
+                dy: 2,
+                dx: -4,
+                sad: 0
+            }
+        );
+    }
+
+    #[test]
+    fn pack_bytes_u32_le_matches_shader_layout() {
+        let bytes = [0x11u8, 0x22, 0x33, 0x44, 0xAA, 0xBB];
+        let words = pack_bytes_u32(&bytes);
+        assert_eq!(words, vec![0x4433_2211, 0x0000_BBAA]);
+    }
+}
