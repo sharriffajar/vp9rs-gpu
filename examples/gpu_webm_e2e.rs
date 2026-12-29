@@ -210,6 +210,7 @@ fn main() {
                 v_8: &v_q_grid,
             }),
             &splits,
+            &leaf_origins,
             &mut scratch,
         )
         .expect("sparse_gpu_to_frame_analysis_adaptive_with_scratch");

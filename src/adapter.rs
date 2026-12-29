@@ -186,13 +186,47 @@ pub fn compute_adaptive_splits_from_mvs(
             return;
         }
 
-        let origin = (mi_col as u32) | ((mi_row as u32) << 16);
         let max_r = (mi_row + bs_mi).min(mi_rows);
         let max_c = (mi_col + bs_mi).min(mi_cols);
+        // Majority/mode vote across all 8x8 blocks in this leaf with a ZERO_MV bias
+        // (tie-break toward (0,0) and lowest SAD) so large leaves do not inherit a
+        // noisy top-left corner MV. Zero heap allocations (n <= 64).
+        let mut best_score: u32 = 0;
+        let mut best_is_zero = false;
+        let mut best_sad = u32::MAX;
+        let mut best_origin = (mi_col as u32) | ((mi_row as u32) << 16);
         for r in mi_row..max_r {
             let off = r * mi_cols;
             for c in mi_col..max_c {
-                leaf_origins[off + c] = origin;
+                let cand = mvs[off + c];
+                let mut votes = 0u32;
+                for rr in mi_row..max_r {
+                    let roff = rr * mi_cols;
+                    for cc in mi_col..max_c {
+                        let o = mvs[roff + cc];
+                        if o.dy == cand.dy && o.dx == cand.dx {
+                            votes += 1;
+                        }
+                    }
+                }
+                let is_zero = cand.dy == 0 && cand.dx == 0;
+                // Slight ZERO_MV preference matches VP9's cheaper ZEROMV signaling.
+                let score = votes + u32::from(is_zero) * 2;
+                let better = score > best_score
+                    || (score == best_score && is_zero && !best_is_zero)
+                    || (score == best_score && is_zero == best_is_zero && cand.sad < best_sad);
+                if better {
+                    best_score = score;
+                    best_is_zero = is_zero;
+                    best_sad = cand.sad;
+                    best_origin = (c as u32) | ((r as u32) << 16);
+                }
+            }
+        }
+        for r in mi_row..max_r {
+            let off = r * mi_cols;
+            for c in mi_col..max_c {
+                leaf_origins[off + c] = best_origin;
             }
         }
     }
@@ -235,13 +269,14 @@ pub fn sparse_gpu_to_frame_analysis_with_scratch(
         luma,
         chroma,
         None,
+        None,
         scratch,
     )
 }
 
 /// Adaptive-partition variant of [`sparse_gpu_to_frame_analysis_with_scratch`].
 ///
-/// Consumes `splits` (produced by [`compute_adaptive_splits_from_mvs`]) and sets
+/// Consumes `splits` and `leaf_origins` (produced by [`compute_adaptive_splits_from_mvs`]) and sets
 /// `cfg.adaptive_split = true`, matching `vp9rs-core`'s `64->32->16` partition traversal.
 #[allow(clippy::too_many_arguments)]
 pub fn sparse_gpu_to_frame_analysis_adaptive_with_scratch(
@@ -252,6 +287,7 @@ pub fn sparse_gpu_to_frame_analysis_adaptive_with_scratch(
     luma: &SparseLumaFrame<'_>,
     chroma: Option<ChromaUvCoeffs<'_>>,
     splits: &[bool],
+    leaf_origins: &[u32],
     scratch: &mut AdapterScratch,
 ) -> Result<FrameAnalysis, GpuBackendError> {
     sparse_gpu_to_frame_analysis_inner(
@@ -262,6 +298,7 @@ pub fn sparse_gpu_to_frame_analysis_adaptive_with_scratch(
         luma,
         chroma,
         Some(splits),
+        Some(leaf_origins),
         scratch,
     )
 }
@@ -275,6 +312,7 @@ fn sparse_gpu_to_frame_analysis_inner(
     luma: &SparseLumaFrame<'_>,
     chroma: Option<ChromaUvCoeffs<'_>>,
     adaptive_splits: Option<&[bool]>,
+    leaf_origins: Option<&[u32]>,
     scratch: &mut AdapterScratch,
 ) -> Result<FrameAnalysis, GpuBackendError> {
     if width == 0 || height == 0 || width % 8 != 0 || height % 8 != 0 {
@@ -390,6 +428,7 @@ fn sparse_gpu_to_frame_analysis_inner(
                 &scratch.y_grid,
                 chroma,
                 adaptive_splits,
+                leaf_origins,
                 &mut split_idx,
                 &mut scratch.leaf_y,
                 &mut scratch.leaf_u,
@@ -473,6 +512,7 @@ fn walk_partition(
     y_grid: &[[i32; 64]],
     chroma: Option<ChromaUvCoeffs<'_>>,
     adaptive_splits: Option<&[bool]>,
+    leaf_origins: Option<&[u32]>,
     split_idx: &mut usize,
     leaf_y: &mut Vec<[i32; 64]>,
     leaf_u: &mut Vec<[i32; 64]>,
@@ -520,6 +560,7 @@ fn walk_partition(
             y_grid,
             chroma,
             adaptive_splits,
+            leaf_origins,
             split_idx,
             leaf_y,
             leaf_u,
@@ -539,6 +580,7 @@ fn walk_partition(
             y_grid,
             chroma,
             adaptive_splits,
+            leaf_origins,
             split_idx,
             leaf_y,
             leaf_u,
@@ -558,6 +600,7 @@ fn walk_partition(
             y_grid,
             chroma,
             adaptive_splits,
+            leaf_origins,
             split_idx,
             leaf_y,
             leaf_u,
@@ -577,6 +620,7 @@ fn walk_partition(
             y_grid,
             chroma,
             adaptive_splits,
+            leaf_origins,
             split_idx,
             leaf_y,
             leaf_u,
@@ -593,7 +637,14 @@ fn walk_partition(
     let (mv_y_q8, mv_x_q8) = if is_keyframe {
         (0, 0)
     } else {
-        let mv = mvs[mi_row * mi_cols + mi_col];
+        let mv = if let Some(origins) = leaf_origins {
+            let origin = origins[mi_row * mi_cols + mi_col];
+            let lbx = (origin & 0xFFFF) as usize;
+            let lby = (origin >> 16) as usize;
+            mvs[lby * mi_cols + lbx]
+        } else {
+            mvs[mi_row * mi_cols + mi_col]
+        };
         // vp9rs-core TileEncoder expects Q4 (1/16-pel) units in mv_y_q8/mv_x_q8.
         (i32::from(mv.dy) * 16, i32::from(mv.dx) * 16)
     };
@@ -811,6 +862,7 @@ mod tests {
             &luma,
             None,
             &splits,
+            &origins,
             &mut scratch,
         )
         .expect("adaptive frame analysis");
