@@ -40,21 +40,34 @@ pub fn gpu_lossy_config(q_idx: u8, is_keyframe: bool) -> LossyConfig {
     cfg
 }
 
-/// Converts a GPU [`SparseLumaFrame`] and optional [`ChromaUvCoeffs`] into a validated
-/// [`PackedFrameAnalysis`] ready for [`vp9rs_core::backend::encode_from_packed_analysis`].
-///
-/// This bypasses `CpuAnalysisBackend` completely: block partition traversal mirrors
-/// `vp9rs-core`'s `TileEncoder::encode_partition` for `adaptive_split = false`,
-/// converting GPU integer-pel MVs into Q4 (`1/16`-pel) units and emitting sparse
-/// `V9CB` coefficient streams in the exact order expected by `encode_frame_from_cache`.
-pub fn sparse_gpu_to_packed_analysis(
+/// Reusable host-side scratch buffers for zero-allocation-per-frame GPU-to-CPU analysis adaptation.
+#[derive(Debug, Default)]
+pub struct AdapterScratch {
+    y_grid: Vec<[i32; 64]>,
+    leaf_y: Vec<[i32; 64]>,
+    leaf_u: Vec<[i32; 64]>,
+    leaf_v: Vec<[i32; 64]>,
+}
+
+impl AdapterScratch {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// Converts a GPU [`SparseLumaFrame`] and optional [`ChromaUvCoeffs`] directly into a validated
+/// [`FrameAnalysis`] using reusable [`AdapterScratch`] buffers (no `V9CB` pack/unpack roundtrip
+/// and no per-frame `8.3 MB` luma grid allocation).
+pub fn sparse_gpu_to_frame_analysis_with_scratch(
     width: u32,
     height: u32,
     is_keyframe: bool,
     q_idx: u8,
     luma: &SparseLumaFrame<'_>,
     chroma: Option<ChromaUvCoeffs<'_>>,
-) -> Result<PackedFrameAnalysis, GpuBackendError> {
+    scratch: &mut AdapterScratch,
+) -> Result<FrameAnalysis, GpuBackendError> {
     if width == 0 || height == 0 || width % 8 != 0 || height % 8 != 0 {
         return Err(GpuBackendError::InvalidDimensions(format!(
             "width ({width}) and height ({height}) must be non-zero multiples of 8"
@@ -100,8 +113,10 @@ pub fn sparse_gpu_to_packed_analysis(
         }
     }
 
-    // Scatter sparse luma entries into raster-ordered 8x8 blocks.
-    let mut y_grid = vec![[0i32; 64]; total_y_blocks];
+    // Reuse and clear only the grid needed for this frame.
+    if scratch.y_grid.len() != total_y_blocks {
+        scratch.y_grid.resize(total_y_blocks, [0i32; 64]);
+    }
     for &(linear_idx, qcoeff) in luma.entries {
         if qcoeff == 0 {
             continue;
@@ -109,7 +124,7 @@ pub fn sparse_gpu_to_packed_analysis(
         let blk = (linear_idx / 64) as usize;
         let k = (linear_idx % 64) as usize;
         if blk < total_y_blocks {
-            y_grid[blk][k] = qcoeff;
+            scratch.y_grid[blk][k] = qcoeff;
         }
     }
 
@@ -138,9 +153,15 @@ pub fn sparse_gpu_to_packed_analysis(
 
     let sb_cols = mi_cols.div_ceil(8);
     let sb_rows = mi_rows.div_ceil(8);
-    let mut leaf_y = Vec::with_capacity(64);
-    let mut leaf_u = Vec::with_capacity(16);
-    let mut leaf_v = Vec::with_capacity(16);
+    if scratch.leaf_y.capacity() < 64 {
+        scratch.leaf_y.reserve(64);
+    }
+    if scratch.leaf_u.capacity() < 16 {
+        scratch.leaf_u.reserve(16);
+    }
+    if scratch.leaf_v.capacity() < 16 {
+        scratch.leaf_v.reserve(16);
+    }
 
     for sb_row in 0..sb_rows {
         for sb_col in 0..sb_cols {
@@ -154,13 +175,25 @@ pub fn sparse_gpu_to_packed_analysis(
                 uv_by_count,
                 is_keyframe,
                 luma.mvs,
-                &y_grid,
+                &scratch.y_grid,
                 chroma,
-                &mut leaf_y,
-                &mut leaf_u,
-                &mut leaf_v,
+                &mut scratch.leaf_y,
+                &mut scratch.leaf_u,
+                &mut scratch.leaf_v,
                 &mut analysis,
             );
+        }
+    }
+
+    // Sparse reset: clear only touched blocks instead of zeroing the entire 8.3 MB grid.
+    for &(linear_idx, qcoeff) in luma.entries {
+        if qcoeff == 0 {
+            continue;
+        }
+        let blk = (linear_idx / 64) as usize;
+        let k = (linear_idx % 64) as usize;
+        if blk < total_y_blocks {
+            scratch.y_grid[blk][k] = 0;
         }
     }
 
@@ -168,6 +201,47 @@ pub fn sparse_gpu_to_packed_analysis(
         .validate()
         .map_err(|e| GpuBackendError::InvalidDimensions(format!("FrameAnalysis invalid: {e}")))?;
 
+    Ok(analysis)
+}
+
+/// Converts a GPU [`SparseLumaFrame`] and optional [`ChromaUvCoeffs`] directly into a validated
+/// [`FrameAnalysis`] ready for [`vp9rs_core::backend::encode_from_analysis`].
+pub fn sparse_gpu_to_frame_analysis(
+    width: u32,
+    height: u32,
+    is_keyframe: bool,
+    q_idx: u8,
+    luma: &SparseLumaFrame<'_>,
+    chroma: Option<ChromaUvCoeffs<'_>>,
+) -> Result<FrameAnalysis, GpuBackendError> {
+    let mut scratch = AdapterScratch::new();
+    sparse_gpu_to_frame_analysis_with_scratch(
+        width,
+        height,
+        is_keyframe,
+        q_idx,
+        luma,
+        chroma,
+        &mut scratch,
+    )
+}
+
+/// Converts a GPU [`SparseLumaFrame`] and optional [`ChromaUvCoeffs`] into a validated
+/// [`PackedFrameAnalysis`] ready for [`vp9rs_core::backend::encode_from_packed_analysis`].
+///
+/// This bypasses `CpuAnalysisBackend` completely: block partition traversal mirrors
+/// `vp9rs-core`'s `TileEncoder::encode_partition` for `adaptive_split = false`,
+/// converting GPU integer-pel MVs into Q4 (`1/16`-pel) units and emitting sparse
+/// `V9CB` coefficient streams in the exact order expected by `encode_frame_from_cache`.
+pub fn sparse_gpu_to_packed_analysis(
+    width: u32,
+    height: u32,
+    is_keyframe: bool,
+    q_idx: u8,
+    luma: &SparseLumaFrame<'_>,
+    chroma: Option<ChromaUvCoeffs<'_>>,
+) -> Result<PackedFrameAnalysis, GpuBackendError> {
+    let analysis = sparse_gpu_to_frame_analysis(width, height, is_keyframe, q_idx, luma, chroma)?;
     Ok(PackedFrameAnalysis::from_analysis(&analysis))
 }
 

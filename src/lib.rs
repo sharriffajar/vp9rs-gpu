@@ -11,11 +11,12 @@ pub mod adapter;
 pub mod wgpu_backend;
 
 pub use adapter::{
-    gpu_lossy_config, sparse_gpu_to_packed_analysis, ChromaUvCoeffs, SparseLumaFrame,
+    gpu_lossy_config, sparse_gpu_to_frame_analysis, sparse_gpu_to_frame_analysis_with_scratch,
+    sparse_gpu_to_packed_analysis, AdapterScratch, ChromaUvCoeffs, SparseLumaFrame,
 };
 pub use vp9rs_core::backend::{
-    encode_from_packed_analysis, BlockDecision, EntropyStateSnapshot, PackedCoeffBuffer,
-    PackedFrameAnalysis, ZeroCopyFrameDesc,
+    encode_from_analysis, encode_from_packed_analysis, BlockDecision, EntropyStateSnapshot,
+    PackedCoeffBuffer, PackedFrameAnalysis, ZeroCopyFrameDesc,
 };
 
 /// Embedded WGSL source for Pass 2 (8x8 block SAD motion estimation).

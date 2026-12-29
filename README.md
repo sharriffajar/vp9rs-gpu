@@ -25,8 +25,8 @@ Verified on Google Colab `Tesla T4` (driver `580.82.07`, `wgpu 24`):
 - **Pass 5c full 2D `filter8` deblocking (`loopfilter_apply_vert.wgsl` -> `loopfilter_apply.wgsl`, single submit, `1080p`):** **`3.28 ms/frame` (`305.2 fps`)**, **`65,536/65,536`** pixels bit-exact.
 - **Pass 5b `loopfilter_apply.wgsl` horizontal `filter8` (`1080p`):** **`3.29 ms/frame` (`303.7 fps`)**, **`65,536/65,536`** pixels bit-exact.
 - **Chroma UV `960x540` (`tx8x8_quant.wgsl`):** **`1.94 ms/frame` (`516.2 fps`)**.
-- **Real moving `1080p` (`q=96`, 30 frames):** **`6.13 ms/frame` (`163.0 fps`)** with **`98.3%` zero coefficients** (`35,071 / 2,073,600` non-zero) using VRAM `ref_y` ping-pong + atomic sparse readback (`<= 1 MiB`).
-- **Direct GPU -> `PackedFrameAnalysis` (`V9CB`) -> WebM e2e (luma-only inter frames, no `CpuAnalysisBackend`):** `sparse_gpu_to_packed_analysis` (`avg_v9cb = 295.7 KB/frame`, `40.43 ms/frame` adapter + single-thread CPU entropy vs `150.48 ms/frame` full CPU contract on Colab host) -> WebM (`588,670 B`), **`ff_err = 0`, `vpx_err = 0`**.
+- **Real moving `1080p` (`q=96`, 30 frames):** **`5.87 ms/frame` (`170.5 fps`)** with **`98.3%` zero coefficients** (`35,071 / 2,073,600` non-zero) using VRAM `ref_y` ping-pong + atomic sparse readback (`<= 1 MiB`).
+- **Direct GPU full-color YUV420 -> `FrameAnalysis` -> WebM e2e (zero `CpuAnalysisBackend` on inter frames, zero `V9CB` roundtrip):** GPU luma **`5.87 ms/f`** + GPU chroma U+V `tx8x8_quant` **`6.38 ms/f`** + `AdapterScratch` & 1-thread CPU entropy **`35.27 ms/f`** (down from `40.43 ms/f` luma-only with `V9CB` roundtrip; vs `106.42 ms/f` CPU contract on Colab host) -> WebM (`1,284,335 B`), **`ff_err = 0`, `vpx_err = 0`**.
 - **Contract WebM verification (CPU ref incl. chroma UV):** `PackedFrameAnalysis` (`V9CB`, `472.5 KB/frame`) -> `encode_from_packed_analysis` -> WebM (`1,993,244 B`), **`ff_err = 0`, `vpx_err = 0`**.
 
 ## Entry Gate (All Green Against `vp9rs v0.2.1`)
