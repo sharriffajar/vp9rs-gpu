@@ -3,7 +3,8 @@
 use std::time::Instant;
 use vp9rs_gpu::wgpu_backend::WgpuContext;
 use vp9rs_gpu::{
-    cpu_reference_lf_mask, cpu_reference_me_grid, cpu_reference_tx8x8_quant, MeConfig,
+    cpu_reference_idct8x8_add, cpu_reference_lf_mask, cpu_reference_me_grid,
+    cpu_reference_tx8x8_quant, MeConfig,
 };
 
 fn main() {
@@ -179,5 +180,50 @@ fn main() {
         "sparse_pingpong_1080p={sp_ms:.2}ms ({:.1} fps, nz={last_nz}/{})",
         1000.0 / sp_ms,
         total_blocks * 64
+    );
+
+    // 5. Pass 4b bit-exact IDCT8x8 + clip add parity + 1080p timing
+    let dc_q = i32::from(vp9rs_core::tables::DC_QLOOKUP[96]);
+    let ac_q = i32::from(vp9rs_core::tables::AC_QLOOKUP[96]);
+    let dq_p: Vec<i32> = cpu_tx
+        .iter()
+        .enumerate()
+        .map(|(i, &q)| q * if i % 64 == 0 { dc_q } else { ac_q })
+        .collect();
+    let cpu_recon = cpu_reference_idct8x8_add(&dq_p, &ref_p);
+    let gpu_recon = ctx.compute_idct8x8_add(&dq_p, &ref_p).expect("gpu idct");
+    assert_eq!(cpu_recon, gpu_recon, "Pass 4b IDCT8x8 parity mismatch!");
+    println!("parity_pass4b_idct8x8=OK blocks={}", dq_p.len() / 64);
+
+    // Chroma UV 8x8 FDCT+quant reuse (960x540 = 8,100 blocks per plane)
+    let uv_blocks = (1920 / 16) * (1080 / 16);
+    let uv_res: Vec<i32> = (0..(uv_blocks * 64))
+        .map(|i| ((i as i32 * 19) % 127) - 63)
+        .collect();
+    let _ = ctx.compute_tx8x8_quant(&uv_res, 96).expect("uv warmup");
+    let t_uv = Instant::now();
+    for _ in 0..iters {
+        let _ = ctx.compute_tx8x8_quant(&uv_res, 96).expect("uv tx");
+    }
+    let uv_ms = t_uv.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+    println!(
+        "chroma_uv_tx8x8_960x540={uv_ms:.2}ms ({:.1} fps, blocks={uv_blocks})",
+        1000.0 / uv_ms
+    );
+
+    let dq_hd = vec![0i32; total_blocks * 64];
+    let _ = ctx
+        .compute_idct8x8_add(&dq_hd, &ref_hd)
+        .expect("idct warmup");
+    let t_idct = Instant::now();
+    for _ in 0..iters {
+        let _ = ctx
+            .compute_idct8x8_add(&dq_hd, &ref_hd)
+            .expect("idct bench");
+    }
+    let idct_ms = t_idct.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+    println!(
+        "idct8x8_1080p_reused={idct_ms:.2}ms ({:.1} fps)",
+        1000.0 / idct_ms
     );
 }

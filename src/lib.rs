@@ -27,8 +27,26 @@ pub const RESIDUAL_TX8X8_QUANT_WGSL: &str = include_str!("../shaders/residual_tx
 pub const RESIDUAL_TX8X8_QUANT_SPARSE_WGSL: &str =
     include_str!("../shaders/residual_tx8x8_quant_sparse.wgsl");
 
+/// Embedded WGSL source for Pass 4b (bit-exact 8x8 inverse DCT + clip add).
+pub const IDCT8X8_ADD_WGSL: &str = include_str!("../shaders/idct8x8_add.wgsl");
+
 /// Embedded WGSL source for Pass 5 (8-pixel horizontal loop filter edge mask).
 pub const LOOPFILTER_MASK_WGSL: &str = include_str!("../shaders/loopfilter_mask.wgsl");
+
+/// Exact CPU reference matching `shaders/idct8x8_add.wgsl` (`vp9rs_core::encoder::idct8x8_add`).
+pub fn cpu_reference_idct8x8_add(dequant: &[i32], pred: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; pred.len()];
+    for ((dq_blk, pred_blk), out_blk) in dequant
+        .as_chunks::<64>()
+        .0
+        .iter()
+        .zip(pred.as_chunks::<64>().0.iter())
+        .zip(out.as_chunks_mut::<64>().0.iter_mut())
+    {
+        *out_blk = vp9rs_core::encoder::idct8x8_add(dq_blk, pred_blk);
+    }
+    out
+}
 
 /// Exact CPU reference matching `shaders/tx8x8_quant.wgsl` (`vp9rs_core::encoder::fdct8x8` + quant).
 pub fn cpu_reference_tx8x8_quant(residuals: &[i32], q_idx: u8) -> Vec<i32> {

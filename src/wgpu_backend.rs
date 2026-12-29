@@ -1,7 +1,7 @@
 //! `wgpu` compute execution backend for `vp9rs-gpu` with persistent buffer reuse.
 
 use crate::{
-    pack_bytes_u32, validate_me_inputs, GpuBackendError, MeConfig, MvCandidate,
+    pack_bytes_u32, validate_me_inputs, GpuBackendError, MeConfig, MvCandidate, IDCT8X8_ADD_WGSL,
     LOOPFILTER_MASK_WGSL, ME_SAD_WGSL, RESIDUAL_TX8X8_QUANT_SPARSE_WGSL, RESIDUAL_TX8X8_QUANT_WGSL,
     TX8X8_QUANT_WGSL,
 };
@@ -24,6 +24,16 @@ struct TxScratch {
     total_blocks: u32,
     params_buf: wgpu::Buffer,
     res_buf: wgpu::Buffer,
+    out_buf: wgpu::Buffer,
+    staging_buf: wgpu::Buffer,
+    bg: wgpu::BindGroup,
+}
+
+struct IdctScratch {
+    total_blocks: u32,
+    params_buf: wgpu::Buffer,
+    dq_buf: wgpu::Buffer,
+    pred_buf: wgpu::Buffer,
     out_buf: wgpu::Buffer,
     staging_buf: wgpu::Buffer,
     bg: wgpu::BindGroup,
@@ -109,11 +119,14 @@ pub struct WgpuContext {
     fused_bgl: wgpu::BindGroupLayout,
     sparse_pipeline: wgpu::ComputePipeline,
     sparse_bgl: wgpu::BindGroupLayout,
+    idct_pipeline: wgpu::ComputePipeline,
+    idct_bgl: wgpu::BindGroupLayout,
     me_scratch: Option<MeScratch>,
     tx_scratch: Option<TxScratch>,
     lf_scratch: Option<LfScratch>,
     fused_scratch: Option<FusedScratch>,
     sparse_scratch: Option<SparseScratch>,
+    idct_scratch: Option<IdctScratch>,
 }
 
 fn bgl_entry(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLayoutEntry {
@@ -317,6 +330,34 @@ impl WgpuContext {
             cache: None,
         });
 
+        // Pass 4b: Bit-exact IDCT8x8 + clip add
+        let idct_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("idct8x8_add.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(IDCT8X8_ADD_WGSL)),
+        });
+        let idct_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("idct bgl"),
+            entries: &[
+                bgl_entry(0, wgpu::BufferBindingType::Uniform),
+                bgl_entry(1, wgpu::BufferBindingType::Storage { read_only: true }),
+                bgl_entry(2, wgpu::BufferBindingType::Storage { read_only: true }),
+                bgl_entry(3, wgpu::BufferBindingType::Storage { read_only: false }),
+            ],
+        });
+        let idct_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("idct pl"),
+            bind_group_layouts: &[&idct_bgl],
+            push_constant_ranges: &[],
+        });
+        let idct_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("idct pipeline"),
+            layout: Some(&idct_pl),
+            module: &idct_shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
         Ok(Self {
             adapter_name: info.name,
             backend: format!("{:?}", info.backend),
@@ -332,11 +373,14 @@ impl WgpuContext {
             fused_bgl,
             sparse_pipeline,
             sparse_bgl,
+            idct_pipeline,
+            idct_bgl,
             me_scratch: None,
             tx_scratch: None,
             lf_scratch: None,
             fused_scratch: None,
             sparse_scratch: None,
+            idct_scratch: None,
         })
     }
 
@@ -1311,5 +1355,137 @@ impl WgpuContext {
             total_nz,
             entries,
         })
+    }
+
+    /// Runs Pass 4b (`idct8x8_add.wgsl`) with reusable GPU buffers (bit-exact vs `idct8x8_add`).
+    pub fn compute_idct8x8_add(
+        &mut self,
+        dequant: &[i32],
+        pred: &[u8],
+    ) -> Result<Vec<u8>, GpuBackendError> {
+        if dequant.is_empty() || dequant.len() % 64 != 0 || dequant.len() != pred.len() {
+            return Err(GpuBackendError::InvalidDimensions(
+                "dequant and pred must have equal length, positive multiple of 64".to_owned(),
+            ));
+        }
+        let total_blocks = (dequant.len() / 64) as u32;
+        let params: [u32; 4] = [total_blocks, 0, 0, 0];
+        let params_bytes = u32_slice_to_le_bytes(&params);
+        let dq_bytes = i32_slice_to_le_bytes(dequant);
+        let pred_u32: Vec<u32> = pred.iter().map(|&b| u32::from(b)).collect();
+        let pred_bytes = u32_slice_to_le_bytes(&pred_u32);
+        let out_byte_len = (pred.len() as u64) * 4;
+
+        let need_alloc = !matches!(
+            &self.idct_scratch,
+            Some(s) if s.total_blocks == total_blocks
+        );
+        if need_alloc {
+            let params_buf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("idct params"),
+                    contents: &params_bytes,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                });
+            let dq_buf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("idct dq"),
+                    contents: &dq_bytes,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                });
+            let pred_buf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("idct pred"),
+                    contents: &pred_bytes,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                });
+            let out_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("idct out"),
+                size: out_byte_len,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let staging_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("idct staging"),
+                size: out_byte_len,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("idct bg"),
+                layout: &self.idct_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: dq_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: pred_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: out_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            self.idct_scratch = Some(IdctScratch {
+                total_blocks,
+                params_buf,
+                dq_buf,
+                pred_buf,
+                out_buf,
+                staging_buf,
+                bg,
+            });
+        } else if let Some(s) = &self.idct_scratch {
+            self.queue.write_buffer(&s.params_buf, 0, &params_bytes);
+            self.queue.write_buffer(&s.dq_buf, 0, &dq_bytes);
+            self.queue.write_buffer(&s.pred_buf, 0, &pred_bytes);
+        }
+
+        let s = self.idct_scratch.as_ref().expect("idct_scratch init");
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("idct encoder"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("idct pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.idct_pipeline);
+            pass.set_bind_group(0, &s.bg, &[]);
+            pass.dispatch_workgroups(total_blocks.div_ceil(64), 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&s.out_buf, 0, &s.staging_buf, 0, out_byte_len);
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = s.staging_buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        rx.recv()
+            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
+            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
+
+        let data = slice.get_mapped_range();
+        let mut out = Vec::with_capacity(pred.len());
+        for chunk in data.chunks_exact(4) {
+            out.push(chunk[0]);
+        }
+        drop(data);
+        s.staging_buf.unmap();
+        Ok(out)
     }
 }
