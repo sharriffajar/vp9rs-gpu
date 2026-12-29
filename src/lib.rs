@@ -36,6 +36,9 @@ pub const IDCT8X8_ADD_WGSL: &str = include_str!("../shaders/idct8x8_add.wgsl");
 /// Embedded WGSL source for Pass 5 (8-pixel horizontal loop filter edge mask).
 pub const LOOPFILTER_MASK_WGSL: &str = include_str!("../shaders/loopfilter_mask.wgsl");
 
+/// Embedded WGSL source for Pass 5b (bit-exact horizontal `filter8` deblocking pass).
+pub const LOOPFILTER_APPLY_WGSL: &str = include_str!("../shaders/loopfilter_apply.wgsl");
+
 /// Exact CPU reference matching `shaders/idct8x8_add.wgsl` (`vp9rs_core::encoder::idct8x8_add`).
 pub fn cpu_reference_idct8x8_add(dequant: &[i32], pred: &[u8]) -> Vec<u8> {
     let mut out = vec![0u8; pred.len()];

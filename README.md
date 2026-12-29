@@ -20,7 +20,8 @@ Cross-platform, royalty-free VP9 encoder backend powered by **`wgpu` compute sha
 
 Verified on Google Colab `Tesla T4` (driver `580.82.07`, `wgpu 24`):
 
-- **6/6 bit-exact parity checks `OK`** against `vp9rs-core v0.2.1` (`me_sad.wgsl`, `tx8x8_quant.wgsl`, `idct8x8_add.wgsl`, `loopfilter_mask.wgsl`, fused VRAM-resident dense, fused VRAM ping-pong sparse).
+- **7/7 bit-exact parity checks `OK`** against `vp9rs-core v0.2.1` (`me_sad.wgsl`, `tx8x8_quant.wgsl`, `idct8x8_add.wgsl`, `loopfilter_mask.wgsl`, fused VRAM-resident dense, fused VRAM ping-pong sparse, and full VRAM-resident `ME + res + FDCT + quant + sparse + IDCT recon`).
+- **Full fused VRAM-resident `1080p` (`ME + res + FDCT8x8 + quant + sparse + IDCT8x8 recon`):** **`5.36 ms/frame` (`186.6 fps`)** (`10.57x` faster than separate passes `56.67 ms / 17.6 fps`).
 - **Real moving `1080p` (`q=96`, 30 frames):** **`6.92 ms/frame` (`144.5 fps`)** with **`98.3%` zero coefficients** (`35,071 / 2,073,600` non-zero) using VRAM `ref_y` ping-pong + atomic sparse readback (`<= 1 MiB`).
 - **Chroma UV `960x540` (`tx8x8_quant.wgsl`):** **`2.07 ms/frame` (`483.1 fps`)**.
 - **Pass 5 `loopfilter_mask.wgsl` (`1080p`):** **`3.72 ms/frame` (`269.1 fps`)**.
