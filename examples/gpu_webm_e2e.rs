@@ -19,7 +19,7 @@ use vp9rs_core::encoder::{LossyConfig, Yuv420Buf, Yuv420Frame};
 use vp9rs_core::webm::{mux_webm_vp9_into, WebmFrame};
 use vp9rs_gpu::wgpu_backend::WgpuContext;
 use vp9rs_gpu::{
-    compute_adaptive_splits_from_mvs, sparse_gpu_to_frame_analysis_adaptive_with_scratch,
+    compute_adaptive_splits_from_mvs, sparse_gpu_to_frame_analysis_adaptive_subpel_with_scratch,
     AdapterScratch, ChromaUvCoeffs, MeConfig,
 };
 
@@ -179,27 +179,29 @@ fn main() {
     for (i, frame) in frames[1..].iter().enumerate() {
         let t0 = Instant::now();
         let mvs = ctx
-            .run_full_vram_me_only(&frame.y, w, h, w, me_cfg)
-            .expect("full vram me only");
+            .run_full_vram_me_and_subpel(&frame.y, w, h, w, me_cfg)
+            .expect("full vram me+subpel");
         let (splits, leaf_origins) =
             compute_adaptive_splits_from_mvs(w, h, &mvs).expect("compute adaptive splits");
         let res = ctx
-            .run_full_vram_pipeline_adaptive_after_me(&leaf_origins, w, h, w, me_cfg, q_idx)
-            .expect("full vram adaptive gpu");
+            .run_full_vram_pipeline_adaptive_subpel_after_me(&leaf_origins, w, h, w, me_cfg, q_idx)
+            .expect("full vram adaptive subpel gpu");
         gpu_luma_secs += t0.elapsed().as_secs_f64();
         total_nz_sum += u64::from(res.total_nz);
 
         let tc = Instant::now();
         let chroma_res = ctx
-            .run_chroma_full_adaptive_next(&frame.u, &frame.v, uv_w, uv_h, uv_w, luma_bx, q_idx)
-            .expect("gpu chroma full adaptive uv");
+            .run_chroma_full_adaptive_subpel_next(
+                &frame.u, &frame.v, uv_w, uv_h, uv_w, luma_bx, q_idx,
+            )
+            .expect("gpu chroma full adaptive subpel uv");
         gpu_chroma_secs += tc.elapsed().as_secs_f64();
         chroma_nz_sum += u64::from(chroma_res.total_nz);
 
         let t1 = Instant::now();
         scatter_sparse(&chroma_res.u_entries, &mut u_q_grid);
         scatter_sparse(&chroma_res.v_entries, &mut v_q_grid);
-        let analysis = sparse_gpu_to_frame_analysis_adaptive_with_scratch(
+        let analysis = sparse_gpu_to_frame_analysis_adaptive_subpel_with_scratch(
             w,
             h,
             false,
@@ -213,7 +215,7 @@ fn main() {
             &leaf_origins,
             &mut scratch,
         )
-        .expect("sparse_gpu_to_frame_analysis_adaptive_with_scratch");
+        .expect("sparse_gpu_to_frame_analysis_adaptive_subpel_with_scratch");
         clear_sparse(&chroma_res.u_entries, &mut u_q_grid);
         clear_sparse(&chroma_res.v_entries, &mut v_q_grid);
         let pkt = encode_from_analysis(&analysis).expect("encode gpu analysis");

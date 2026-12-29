@@ -52,7 +52,8 @@ All shaders are pure WGSL (`#![forbid(unsafe_code)]`, zero CUDA/NVENC lock-in) a
 | Real `rustren-showreel` 60f (closed-loop Y + SB MV + `kf_rec`) | `ff_err=0 vpx_err=0` | `9.53 + 2.62 ms` GPU | `82.3 fps` GPU | SSIM `0.9729`, PSNR `34.65 dB` (`U 42.95 / V 39.56`) |
 | Real `rustren-showreel` 60f (closed-loop Y+U+V + overhang fix) | `ff_err=0 vpx_err=0` | `9.85 + 3.06 ms` GPU | `77.5 fps` GPU | SSIM `0.9761`, PSNR `34.82 dB` (`U 45.83 / V 42.18`), `1,231,324 B` |
 | Real `rustren-showreel` 60f (+ GPU `adaptive_split` `64->32->16`) | `ff_err=0 vpx_err=0` | `11.91 + 3.22 ms` GPU | `66.1 fps` GPU | SSIM `0.9778`, PSNR `34.97 dB` (`Y 33.41`), `1,261,222 B` |
-| **Real `rustren-showreel` 60f (+ majority-vote `ZERO_MV` leaf MV)** | **`ff_err=0 vpx_err=0`** | **`21.33 + 4.09 ms` (`O(n^2)` host vote)** | **`+ 22.64 ms` entropy** | **SSIM `0.9815`, PSNR `35.05 dB` (`Y 33.48`, `0.044 dB` gap!), `915,080 B` (`-27.4%`)** |
+| Real `rustren-showreel` 60f (+ majority-vote `ZERO_MV` leaf MV) | `ff_err=0 vpx_err=0` | `21.33 + 4.09 ms` | `+ 22.64 ms` entropy | SSIM `0.9815`, PSNR `35.05 dB`, `915,080 B` (`-27.4%`) |
+| **Real `rustren-showreel` 60f (+ 8-tap sub-pixel ME, `quarter-pel`)** | **`ff_err=0 vpx_err=0`** | **`22.31 + 2.81 ms`** | **`+ 21.25 ms` entropy** | **SSIM `0.9812`, PSNR `35.06 dB` (`Y 33.48`, `min 27.06`), `874,154 B` (`+4.3%` vs CPU!)** |
 | **Full fused `ME + res + FDCT + quant + sparse + IDCT recon`** | **`OK (1521/65536 nz)`** | **`3.58 ms`** | **`279.3 fps`** | **Latest T4 run (`subpel_me` suite)** |
 | **Pass 2b `subpel_me.wgsl` (8-tap half->quarter pel)** | **`1024/1024 OK`** | **`7.83 ms`** | **`127.7 fps`** | **Bit-exact vs `refine_subpel_8tap`** |
 | **Pass 5b `loopfilter_apply.wgsl` (`horiz8`)** | **`65536/65536 OK`** | **`3.01 ms`** | **`332.0 fps`** | **Race-free bit-exact `filter8`** |

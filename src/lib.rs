@@ -12,6 +12,7 @@ pub mod wgpu_backend;
 
 pub use adapter::{
     compute_adaptive_splits_from_mvs, gpu_lossy_config, sparse_gpu_to_frame_analysis,
+    sparse_gpu_to_frame_analysis_adaptive_subpel_with_scratch,
     sparse_gpu_to_frame_analysis_adaptive_with_scratch, sparse_gpu_to_frame_analysis_with_scratch,
     sparse_gpu_to_packed_analysis, AdapterScratch, ChromaUvCoeffs, SparseLumaFrame,
 };

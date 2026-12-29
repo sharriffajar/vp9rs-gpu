@@ -281,6 +281,7 @@ pub fn sparse_gpu_to_frame_analysis_with_scratch(
         chroma,
         None,
         None,
+        false,
         scratch,
     )
 }
@@ -310,6 +311,37 @@ pub fn sparse_gpu_to_frame_analysis_adaptive_with_scratch(
         chroma,
         Some(splits),
         Some(leaf_origins),
+        false,
+        scratch,
+    )
+}
+
+/// Sub-pixel variant of [`sparse_gpu_to_frame_analysis_adaptive_with_scratch`].
+///
+/// Expects `luma.mvs` in `1/8`-pel units (from `subpel_me.wgsl`, always even / quarter-pel)
+/// and scales them to `TileEncoder`'s `1/16`-pel Q4 units (`* 2`).
+#[allow(clippy::too_many_arguments)]
+pub fn sparse_gpu_to_frame_analysis_adaptive_subpel_with_scratch(
+    width: u32,
+    height: u32,
+    is_keyframe: bool,
+    q_idx: u8,
+    luma: &SparseLumaFrame<'_>,
+    chroma: Option<ChromaUvCoeffs<'_>>,
+    splits: &[bool],
+    leaf_origins: &[u32],
+    scratch: &mut AdapterScratch,
+) -> Result<FrameAnalysis, GpuBackendError> {
+    sparse_gpu_to_frame_analysis_inner(
+        width,
+        height,
+        is_keyframe,
+        q_idx,
+        luma,
+        chroma,
+        Some(splits),
+        Some(leaf_origins),
+        true,
         scratch,
     )
 }
@@ -324,6 +356,7 @@ fn sparse_gpu_to_frame_analysis_inner(
     chroma: Option<ChromaUvCoeffs<'_>>,
     adaptive_splits: Option<&[bool]>,
     leaf_origins: Option<&[u32]>,
+    subpel_mv: bool,
     scratch: &mut AdapterScratch,
 ) -> Result<FrameAnalysis, GpuBackendError> {
     if width == 0 || height == 0 || width % 8 != 0 || height % 8 != 0 {
@@ -388,6 +421,7 @@ fn sparse_gpu_to_frame_analysis_inner(
 
     let mut cfg = gpu_lossy_config(q_idx, is_keyframe);
     cfg.adaptive_split = adaptive_splits.is_some();
+    cfg.subpel_me = subpel_mv;
     let mut analysis = FrameAnalysis {
         width,
         height,
@@ -440,6 +474,7 @@ fn sparse_gpu_to_frame_analysis_inner(
                 chroma,
                 adaptive_splits,
                 leaf_origins,
+                subpel_mv,
                 &mut split_idx,
                 &mut scratch.leaf_y,
                 &mut scratch.leaf_u,
@@ -524,6 +559,7 @@ fn walk_partition(
     chroma: Option<ChromaUvCoeffs<'_>>,
     adaptive_splits: Option<&[bool]>,
     leaf_origins: Option<&[u32]>,
+    subpel_mv: bool,
     split_idx: &mut usize,
     leaf_y: &mut Vec<[i32; 64]>,
     leaf_u: &mut Vec<[i32; 64]>,
@@ -572,6 +608,7 @@ fn walk_partition(
             chroma,
             adaptive_splits,
             leaf_origins,
+            subpel_mv,
             split_idx,
             leaf_y,
             leaf_u,
@@ -592,6 +629,7 @@ fn walk_partition(
             chroma,
             adaptive_splits,
             leaf_origins,
+            subpel_mv,
             split_idx,
             leaf_y,
             leaf_u,
@@ -612,6 +650,7 @@ fn walk_partition(
             chroma,
             adaptive_splits,
             leaf_origins,
+            subpel_mv,
             split_idx,
             leaf_y,
             leaf_u,
@@ -632,6 +671,7 @@ fn walk_partition(
             chroma,
             adaptive_splits,
             leaf_origins,
+            subpel_mv,
             split_idx,
             leaf_y,
             leaf_u,
@@ -657,7 +697,8 @@ fn walk_partition(
             mvs[mi_row * mi_cols + mi_col]
         };
         // vp9rs-core TileEncoder expects Q4 (1/16-pel) units in mv_y_q8/mv_x_q8.
-        (i32::from(mv.dy) * 16, i32::from(mv.dx) * 16)
+        let scale = if subpel_mv { 2 } else { 16 };
+        (i32::from(mv.dy) * scale, i32::from(mv.dx) * scale)
     };
 
     leaf_y.clear();

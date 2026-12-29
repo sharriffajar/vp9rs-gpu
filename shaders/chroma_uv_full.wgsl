@@ -57,6 +57,43 @@ fn load_u8(buf_sel: u32, x: u32, y: u32) -> i32 {
     return i32((word >> shift) & 0xFFu);
 }
 
+fn load_u8_clamped(buf_sel: u32, x: i32, y: i32) -> i32 {
+    let cx = u32(clamp(x, 0, i32(params.uv_width) - 1));
+    let cy = u32(clamp(y, 0, i32(params.uv_height) - 1));
+    let idx = cy * params.uv_stride + cx;
+    let word_idx = idx >> 2u;
+    let shift = (idx & 3u) << 3u;
+    var word: u32 = 0u;
+    if (buf_sel == 0u) {
+        word = cur_plane[word_idx];
+    } else {
+        word = ref_plane[word_idx];
+    }
+    return i32((word >> shift) & 0xFFu);
+}
+
+fn get_tap_uv(phase: i32, t: i32) -> i32 {
+    let tbl = array<i32, 128>(
+         0, 0,   0, 128,   0,   0, 0,  0,
+         0, 1,  -5, 126,   8,  -3, 1,  0,
+        -1, 3, -10, 122,  18,  -6, 2,  0,
+        -1, 4, -13, 118,  27,  -9, 3, -1,
+        -1, 4, -16, 112,  37, -11, 4, -1,
+        -1, 5, -18, 105,  48, -14, 4, -1,
+        -1, 5, -19,  97,  58, -16, 5, -1,
+        -1, 6, -19,  88,  68, -18, 5, -1,
+        -1, 6, -19,  78,  78, -19, 6, -1,
+        -1, 5, -18,  68,  88, -19, 6, -1,
+        -1, 5, -16,  58,  97, -19, 5, -1,
+        -1, 4, -14,  48, 105, -18, 5, -1,
+        -1, 4, -11,  37, 112, -16, 4, -1,
+        -1, 3,  -9,  27, 118, -13, 4, -1,
+         0, 2,  -6,  18, 122, -10, 3, -1,
+         0, 1,  -3,   8, 126,  -5, 1,  0,
+    );
+    return tbl[phase * 8 + t];
+}
+
 fn unpack_i16(v: u32) -> i32 {
     return (i32(v) << 16u) >> 16u;
 }
@@ -150,21 +187,79 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         luma_blk = (sb_y * 2u) * params.luma_blocks_x + (sb_x * 2u);
     }
     let mv_word = luma_mv_buf[luma_blk].x;
-    let dy = unpack_i16(mv_word & 0xFFFFu) / 2;
-    let dx = unpack_i16((mv_word >> 16u) & 0xFFFFu) / 2;
+    let use_subpel = (params.plane_flag & 0x20000000u) != 0u;
+    let raw_dy = unpack_i16(mv_word & 0xFFFFu);
+    let raw_dx = unpack_i16((mv_word >> 16u) & 0xFFFFu);
+    let dy = raw_dy / 2;
+    let dx = raw_dx / 2;
     let rx0 = u32(clamp(i32(x0) + dx, 0, i32(params.uv_width) - 8));
     let ry0 = u32(clamp(i32(y0) + dy, 0, i32(params.uv_height) - 8));
 
     var pred: array<i32, 64>;
     var res: array<i32, 64>;
     var nz_res: i32 = 0;
-    for (var r: u32 = 0u; r < 8u; r = r + 1u) {
-        for (var c: u32 = 0u; c < 8u; c = c + 1u) {
-            let pv = load_u8(1u, rx0 + c, ry0 + r);
-            let d = load_u8(0u, x0 + c, y0 + r) - pv;
-            pred[r * 8u + c] = pv;
-            res[r * 8u + c] = d;
-            nz_res = nz_res | d;
+    if (use_subpel) {
+        // 4:2:0 subsampling: luma 1/8-pel (raw_dy, raw_dx) == chroma 1/16-pel (Q4).
+        let iy_base = raw_dy >> 4u;
+        let ix_base = raw_dx >> 4u;
+        let py = raw_dy - iy_base * 16;
+        let px = raw_dx - ix_base * 16;
+        if (py == 0 && px == 0) {
+            for (var r: u32 = 0u; r < 8u; r = r + 1u) {
+                for (var c: u32 = 0u; c < 8u; c = c + 1u) {
+                    let pv = load_u8_clamped(1u, i32(x0 + c) + ix_base, i32(y0 + r) + iy_base);
+                    let d = load_u8(0u, x0 + c, y0 + r) - pv;
+                    pred[r * 8u + c] = pv;
+                    res[r * 8u + c] = d;
+                    nz_res = nz_res | d;
+                }
+            }
+        } else {
+            var htmp: array<i32, 120>;
+            for (var r: i32 = 0; r < 15; r = r + 1) {
+                let ry = i32(y0) + iy_base + r - 3;
+                for (var c: i32 = 0; c < 8; c = c + 1) {
+                    let rx = i32(x0) + ix_base + c;
+                    var sum: i32 = 0;
+                    if (px == 0) {
+                        sum = load_u8_clamped(1u, rx, ry);
+                    } else {
+                        for (var t: i32 = 0; t < 8; t = t + 1) {
+                            sum = sum + load_u8_clamped(1u, rx + t - 3, ry) * get_tap_uv(px, t);
+                        }
+                        sum = clamp((sum + 64) >> 7u, 0, 255);
+                    }
+                    htmp[r * 8 + c] = sum;
+                }
+            }
+            for (var r: u32 = 0u; r < 8u; r = r + 1u) {
+                for (var c: u32 = 0u; c < 8u; c = c + 1u) {
+                    var pv: i32 = 0;
+                    if (py == 0) {
+                        pv = htmp[(i32(r) + 3) * 8 + i32(c)];
+                    } else {
+                        var sum: i32 = 0;
+                        for (var t: i32 = 0; t < 8; t = t + 1) {
+                            sum = sum + htmp[(i32(r) + t) * 8 + i32(c)] * get_tap_uv(py, t);
+                        }
+                        pv = clamp((sum + 64) >> 7u, 0, 255);
+                    }
+                    let d = load_u8(0u, x0 + c, y0 + r) - pv;
+                    pred[r * 8u + c] = pv;
+                    res[r * 8u + c] = d;
+                    nz_res = nz_res | d;
+                }
+            }
+        }
+    } else {
+        for (var r: u32 = 0u; r < 8u; r = r + 1u) {
+            for (var c: u32 = 0u; c < 8u; c = c + 1u) {
+                let pv = load_u8(1u, rx0 + c, ry0 + r);
+                let d = load_u8(0u, x0 + c, y0 + r) - pv;
+                pred[r * 8u + c] = pv;
+                res[r * 8u + c] = d;
+                nz_res = nz_res | d;
+            }
         }
     }
 

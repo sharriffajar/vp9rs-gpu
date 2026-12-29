@@ -57,6 +57,45 @@ fn load_u8(buf_sel: u32, x: u32, y: u32) -> i32 {
     return i32((word >> shift) & 0xFFu);
 }
 
+fn load_u8_clamped(buf_sel: u32, x: i32, y: i32) -> i32 {
+    let cx = u32(clamp(x, 0, i32(params.width) - 1));
+    let cy = u32(clamp(y, 0, i32(params.height) - 1));
+    let idx = cy * params.stride + cx;
+    let word_idx = idx >> 2u;
+    let shift = (idx & 3u) << 3u;
+    var word: u32 = 0u;
+    if (buf_sel == 0u) {
+        word = cur_y[word_idx];
+    } else {
+        word = ref_y[word_idx];
+    }
+    return i32((word >> shift) & 0xFFu);
+}
+
+fn get_tap_q4(phase: i32, t: i32) -> i32 {
+    if (phase == 0) { if (t == 3) { return 128; } return 0; }
+    if (phase == 4) {
+        if (t == 0 || t == 7) { return -1; }
+        if (t == 1 || t == 6) { return 4; }
+        if (t == 2) { return -16; }
+        if (t == 3) { return 112; }
+        if (t == 4) { return 37; }
+        return -11;
+    }
+    if (phase == 8) {
+        if (t == 0 || t == 7) { return -1; }
+        if (t == 1 || t == 6) { return 6; }
+        if (t == 2 || t == 5) { return -19; }
+        return 78;
+    }
+    if (t == 0 || t == 7) { return -1; }
+    if (t == 1 || t == 6) { return 4; }
+    if (t == 2) { return -11; }
+    if (t == 3) { return 37; }
+    if (t == 4) { return 112; }
+    return -16;
+}
+
 fn unpack_i16(v: u32) -> i32 {
     return (i32(v) << 16u) >> 16u;
 }
@@ -147,13 +186,70 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var pred: array<i32, 64>;
     var res: array<i32, 64>;
     var nz_res: i32 = 0;
-    for (var r: u32 = 0u; r < 8u; r = r + 1u) {
-        for (var c: u32 = 0u; c < 8u; c = c + 1u) {
-            let pv = load_u8(1u, rx0 + c, ry0 + r);
-            let d = load_u8(0u, x0 + c, y0 + r) - pv;
-            pred[r * 8u + c] = pv;
-            res[r * 8u + c] = d;
-            nz_res = nz_res | d;
+    if (params.pad2 != 0u) {
+        // Sub-pixel mode: mv_buf holds 1/8-pel (my8, mx8), so my_q4 = my8 * 2, mx_q4 = mx8 * 2.
+        let my_q4 = dy * 2;
+        let mx_q4 = dx * 2;
+        let iy_base = my_q4 >> 4u;
+        let ix_base = mx_q4 >> 4u;
+        let py = my_q4 - iy_base * 16;
+        let px = mx_q4 - ix_base * 16;
+        if (py == 0 && px == 0) {
+            for (var r: u32 = 0u; r < 8u; r = r + 1u) {
+                for (var c: u32 = 0u; c < 8u; c = c + 1u) {
+                    let pv = load_u8_clamped(1u, i32(x0 + c) + ix_base, i32(y0 + r) + iy_base);
+                    let d = load_u8(0u, x0 + c, y0 + r) - pv;
+                    pred[r * 8u + c] = pv;
+                    res[r * 8u + c] = d;
+                    nz_res = nz_res | d;
+                }
+            }
+        } else {
+            var htmp: array<i32, 120>;
+            for (var r: i32 = 0; r < 15; r = r + 1) {
+                let ry = i32(y0) + iy_base + r - 3;
+                for (var c: i32 = 0; c < 8; c = c + 1) {
+                    let rx = i32(x0) + ix_base + c;
+                    var sum: i32 = 0;
+                    if (px == 0) {
+                        sum = load_u8_clamped(1u, rx, ry);
+                    } else {
+                        for (var t: i32 = 0; t < 8; t = t + 1) {
+                            sum = sum + load_u8_clamped(1u, rx + t - 3, ry) * get_tap_q4(px, t);
+                        }
+                        sum = clamp((sum + 64) >> 7u, 0, 255);
+                    }
+                    htmp[r * 8 + c] = sum;
+                }
+            }
+            for (var r: u32 = 0u; r < 8u; r = r + 1u) {
+                for (var c: u32 = 0u; c < 8u; c = c + 1u) {
+                    var pv: i32 = 0;
+                    if (py == 0) {
+                        pv = htmp[(i32(r) + 3) * 8 + i32(c)];
+                    } else {
+                        var sum: i32 = 0;
+                        for (var t: i32 = 0; t < 8; t = t + 1) {
+                            sum = sum + htmp[(i32(r) + t) * 8 + i32(c)] * get_tap_q4(py, t);
+                        }
+                        pv = clamp((sum + 64) >> 7u, 0, 255);
+                    }
+                    let d = load_u8(0u, x0 + c, y0 + r) - pv;
+                    pred[r * 8u + c] = pv;
+                    res[r * 8u + c] = d;
+                    nz_res = nz_res | d;
+                }
+            }
+        }
+    } else {
+        for (var r: u32 = 0u; r < 8u; r = r + 1u) {
+            for (var c: u32 = 0u; c < 8u; c = c + 1u) {
+                let pv = load_u8(1u, rx0 + c, ry0 + r);
+                let d = load_u8(0u, x0 + c, y0 + r) - pv;
+                pred[r * 8u + c] = pv;
+                res[r * 8u + c] = d;
+                nz_res = nz_res | d;
+            }
         }
     }
 

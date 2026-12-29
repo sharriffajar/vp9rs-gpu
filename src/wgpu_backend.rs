@@ -51,6 +51,8 @@ struct FullVramScratch {
     slot_b: wgpu::Buffer,
     leaf_origins_buf: wgpu::Buffer,
     mv_buf: wgpu::Buffer,
+    _subpel_mv_buf: wgpu::Buffer,
+    subpel_params_buf: wgpu::Buffer,
     count_buf: wgpu::Buffer,
     sparse_buf: wgpu::Buffer,
     mv_staging: wgpu::Buffer,
@@ -58,6 +60,8 @@ struct FullVramScratch {
     sparse_staging: wgpu::Buffer,
     me_bg_ab: wgpu::BindGroup,
     me_bg_ba: wgpu::BindGroup,
+    subpel_bg_ab: wgpu::BindGroup,
+    subpel_bg_ba: wgpu::BindGroup,
     full_bg_ab: wgpu::BindGroup,
     full_bg_ba: wgpu::BindGroup,
 }
@@ -1829,7 +1833,21 @@ impl WgpuContext {
         let mv_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("full mv_buf"),
             size: mv_bytes_len,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let subpel_mv_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("full subpel mv_buf"),
+            size: mv_bytes_len,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let subpel_params_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("full subpel params"),
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let count_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -1949,8 +1967,38 @@ impl WgpuContext {
                 ],
             })
         };
+        let make_subpel_bg = |cur: &wgpu::Buffer, refb: &wgpu::Buffer| {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("full subpel bg"),
+                layout: &self.subpel_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: subpel_params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: cur.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: refb.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: mv_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: subpel_mv_buf.as_entire_binding(),
+                    },
+                ],
+            })
+        };
         let me_bg_ab = make_me_bg(&slot_a, &slot_b);
         let me_bg_ba = make_me_bg(&slot_a, &slot_c);
+        let subpel_bg_ab = make_subpel_bg(&slot_a, &slot_b);
+        let subpel_bg_ba = make_subpel_bg(&slot_a, &slot_c);
         let full_bg_ab = make_full_bg(&slot_a, &slot_b, &slot_c);
         let full_bg_ba = make_full_bg(&slot_a, &slot_c, &slot_b);
 
@@ -1965,6 +2013,8 @@ impl WgpuContext {
             slot_b,
             leaf_origins_buf,
             mv_buf,
+            _subpel_mv_buf: subpel_mv_buf,
+            subpel_params_buf,
             count_buf,
             sparse_buf,
             mv_staging,
@@ -1972,6 +2022,8 @@ impl WgpuContext {
             sparse_staging,
             me_bg_ab,
             me_bg_ba,
+            subpel_bg_ab,
+            subpel_bg_ba,
             full_bg_ab,
             full_bg_ba,
         });
@@ -2006,7 +2058,7 @@ impl WgpuContext {
         cfg: MeConfig,
         q_idx: u8,
     ) -> Result<SparseVramFrame, GpuBackendError> {
-        self.run_full_vram_pipeline_inner(cur_y, width, height, stride, cfg, q_idx, 0, true)
+        self.run_full_vram_pipeline_inner(cur_y, width, height, stride, cfg, q_idx, 0, true, false)
     }
 
     /// Closed-loop variant of [`Self::run_full_vram_pipeline_next`] that snaps every 8x8 block's
@@ -2022,7 +2074,21 @@ impl WgpuContext {
         cfg: MeConfig,
         q_idx: u8,
     ) -> Result<SparseVramFrame, GpuBackendError> {
-        self.run_full_vram_pipeline_inner(cur_y, width, height, stride, cfg, q_idx, 1, true)
+        self.run_full_vram_pipeline_inner(cur_y, width, height, stride, cfg, q_idx, 1, true, false)
+    }
+
+    /// Sub-pixel adaptive Phase A: uploads `cur_y` to `full_scratch.slot_a`, runs `me_pipeline`
+    /// followed by `subpel_pipeline` in ONE VRAM submit, copies `subpel_mv_buf -> mv_buf` in VRAM,
+    /// and returns per-8x8 `1/8`-pel MVs/SADs.
+    pub fn run_full_vram_me_and_subpel(
+        &mut self,
+        cur_y: &[u8],
+        width: u32,
+        height: u32,
+        stride: u32,
+        cfg: MeConfig,
+    ) -> Result<Vec<MvCandidate>, GpuBackendError> {
+        self.run_full_vram_me_inner(cur_y, width, height, stride, cfg, true)
     }
 
     /// Adaptive-split Phase A: uploads `cur_y` to `full_scratch.slot_a`, runs ONLY `me_pipeline`
@@ -2035,6 +2101,18 @@ impl WgpuContext {
         height: u32,
         stride: u32,
         cfg: MeConfig,
+    ) -> Result<Vec<MvCandidate>, GpuBackendError> {
+        self.run_full_vram_me_inner(cur_y, width, height, stride, cfg, false)
+    }
+
+    fn run_full_vram_me_inner(
+        &mut self,
+        cur_y: &[u8],
+        width: u32,
+        height: u32,
+        stride: u32,
+        cfg: MeConfig,
+        with_subpel: bool,
     ) -> Result<Vec<MvCandidate>, GpuBackendError> {
         const MAX_SPARSE: u32 = 131_072;
         validate_me_inputs(cur_y, cur_y, width, height, stride)?;
@@ -2054,12 +2132,25 @@ impl WgpuContext {
             0,
             0,
         ];
+        let subpel_params: [u32; 8] = [width, height, stride, blocks_x, blocks_y, 0, 0, 0];
         let cur_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(cur_y));
 
         let s = self.full_scratch.as_ref().expect("full_scratch init");
         let me_bg = if !s.flip { &s.me_bg_ab } else { &s.me_bg_ba };
+        let subpel_bg = if !s.flip {
+            &s.subpel_bg_ab
+        } else {
+            &s.subpel_bg_ba
+        };
         self.queue
             .write_buffer(&s.me_params_buf, 0, &u32_slice_to_le_bytes(&me_params));
+        if with_subpel {
+            self.queue.write_buffer(
+                &s.subpel_params_buf,
+                0,
+                &u32_slice_to_le_bytes(&subpel_params),
+            );
+        }
         self.queue.write_buffer(&s.slot_a, 0, &cur_bytes);
 
         let groups = total_blocks.div_ceil(64);
@@ -2076,6 +2167,14 @@ impl WgpuContext {
             pass.set_pipeline(&self.me_pipeline);
             pass.set_bind_group(0, me_bg, &[]);
             pass.dispatch_workgroups(groups, 1, 1);
+            if with_subpel {
+                pass.set_pipeline(&self.subpel_pipeline);
+                pass.set_bind_group(0, subpel_bg, &[]);
+                pass.dispatch_workgroups(groups, 1, 1);
+            }
+        }
+        if with_subpel {
+            encoder.copy_buffer_to_buffer(&s._subpel_mv_buf, 0, &s.mv_buf, 0, mv_bytes_len);
         }
         encoder.copy_buffer_to_buffer(&s.mv_buf, 0, &s.mv_staging, 0, mv_bytes_len);
         self.queue.submit(Some(encoder.finish()));
@@ -2129,7 +2228,26 @@ impl WgpuContext {
         })?;
         self.queue
             .write_buffer(&s.leaf_origins_buf, 0, &u32_slice_to_le_bytes(leaf_origins));
-        self.run_full_vram_pipeline_inner(&[], width, height, stride, cfg, q_idx, 2, false)
+        self.run_full_vram_pipeline_inner(&[], width, height, stride, cfg, q_idx, 2, false, false)
+    }
+
+    /// Sub-pixel adaptive Phase B: runs `vram_full_8x8` using `1/8`-pel MVs from
+    /// [`Self::run_full_vram_me_and_subpel`] with 8-tap `EIGHTTAP_REGULAR` interpolation (`pad2 = 1`).
+    pub fn run_full_vram_pipeline_adaptive_subpel_after_me(
+        &mut self,
+        leaf_origins: &[u32],
+        width: u32,
+        height: u32,
+        stride: u32,
+        cfg: MeConfig,
+        q_idx: u8,
+    ) -> Result<SparseVramFrame, GpuBackendError> {
+        let s = self.full_scratch.as_ref().ok_or_else(|| {
+            GpuBackendError::DeviceError("call run_full_vram_me_and_subpel first".into())
+        })?;
+        self.queue
+            .write_buffer(&s.leaf_origins_buf, 0, &u32_slice_to_le_bytes(leaf_origins));
+        self.run_full_vram_pipeline_inner(&[], width, height, stride, cfg, q_idx, 2, false, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2143,6 +2261,7 @@ impl WgpuContext {
         q_idx: u8,
         mv_mode: u32,
         run_me: bool,
+        subpel_mode: bool,
     ) -> Result<SparseVramFrame, GpuBackendError> {
         const MAX_SPARSE: u32 = 131_072;
         if run_me {
@@ -2180,7 +2299,7 @@ impl WgpuContext {
             ((ac_q * 3) >> 3) as u32,
             MAX_SPARSE,
             mv_mode,
-            0,
+            u32::from(subpel_mode),
         ];
         let cur_bytes = if run_me {
             u32_slice_to_le_bytes(&pack_bytes_u32(cur_y))
@@ -3171,6 +3290,7 @@ impl WgpuContext {
             luma_blocks_x,
             q_idx,
             false,
+            false,
         )
     }
 
@@ -3196,6 +3316,32 @@ impl WgpuContext {
             luma_blocks_x,
             q_idx,
             true,
+            false,
+        )
+    }
+
+    /// Adaptive-split + sub-pixel 8-tap variant of [`Self::run_chroma_full_next`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_chroma_full_adaptive_subpel_next(
+        &mut self,
+        cur_u: &[u8],
+        cur_v: &[u8],
+        uv_w: u32,
+        uv_h: u32,
+        uv_stride: u32,
+        luma_blocks_x: u32,
+        q_idx: u8,
+    ) -> Result<SparseChromaFrame, GpuBackendError> {
+        self.run_chroma_full_inner(
+            cur_u,
+            cur_v,
+            uv_w,
+            uv_h,
+            uv_stride,
+            luma_blocks_x,
+            q_idx,
+            true,
+            true,
         )
     }
 
@@ -3210,11 +3356,14 @@ impl WgpuContext {
         luma_blocks_x: u32,
         q_idx: u8,
         use_leaf_origins: bool,
+        use_subpel: bool,
     ) -> Result<SparseChromaFrame, GpuBackendError> {
         const MAX_CHROMA_SPARSE: u32 = 65_536;
         const PLANE_V_FLAG: u32 = 0x8000_0000;
         const USE_LEAF_FLAG: u32 = 0x4000_0000;
-        let mode_flag = if use_leaf_origins { USE_LEAF_FLAG } else { 0 };
+        const USE_SUBPEL_FLAG: u32 = 0x2000_0000;
+        let mode_flag = (if use_leaf_origins { USE_LEAF_FLAG } else { 0 })
+            | (if use_subpel { USE_SUBPEL_FLAG } else { 0 });
         self.ensure_chroma_full_scratch(uv_w, uv_h, uv_stride, luma_blocks_x, MAX_CHROMA_SPARSE)?;
 
         let uv_blocks_x = uv_w / 8;
