@@ -189,38 +189,49 @@ pub fn compute_adaptive_splits_from_mvs(
         let max_r = (mi_row + bs_mi).min(mi_rows);
         let max_c = (mi_col + bs_mi).min(mi_cols);
         // Majority/mode vote across all 8x8 blocks in this leaf with a ZERO_MV bias
-        // (tie-break toward (0,0) and lowest SAD) so large leaves do not inherit a
-        // noisy top-left corner MV. Zero heap allocations (n <= 64).
-        let mut best_score: u32 = 0;
-        let mut best_is_zero = false;
-        let mut best_sad = u32::MAX;
-        let mut best_origin = (mi_col as u32) | ((mi_row as u32) << 16);
+        // (tie-break toward (0,0) and lowest SAD) using a compact stack table
+        // (zero heap alloc; typically 1-4 unique MVs per leaf).
+        let mut unique = [(0i16, 0i16, 0u32, u32::MAX, 0u32); 64]; // (dy, dx, votes, min_sad, origin)
+        let mut unique_len = 0usize;
         for r in mi_row..max_r {
             let off = r * mi_cols;
             for c in mi_col..max_c {
                 let cand = mvs[off + c];
-                let mut votes = 0u32;
-                for rr in mi_row..max_r {
-                    let roff = rr * mi_cols;
-                    for cc in mi_col..max_c {
-                        let o = mvs[roff + cc];
-                        if o.dy == cand.dy && o.dx == cand.dx {
-                            votes += 1;
+                let origin = (c as u32) | ((r as u32) << 16);
+                let mut found = false;
+                for entry in &mut unique[..unique_len] {
+                    if entry.0 == cand.dy && entry.1 == cand.dx {
+                        entry.2 += 1;
+                        if cand.sad < entry.3 {
+                            entry.3 = cand.sad;
+                            entry.4 = origin;
                         }
+                        found = true;
+                        break;
                     }
                 }
-                let is_zero = cand.dy == 0 && cand.dx == 0;
-                // Slight ZERO_MV preference matches VP9's cheaper ZEROMV signaling.
-                let score = votes + u32::from(is_zero) * 2;
-                let better = score > best_score
-                    || (score == best_score && is_zero && !best_is_zero)
-                    || (score == best_score && is_zero == best_is_zero && cand.sad < best_sad);
-                if better {
-                    best_score = score;
-                    best_is_zero = is_zero;
-                    best_sad = cand.sad;
-                    best_origin = (c as u32) | ((r as u32) << 16);
+                if !found && unique_len < unique.len() {
+                    unique[unique_len] = (cand.dy, cand.dx, 1, cand.sad, origin);
+                    unique_len += 1;
                 }
+            }
+        }
+        let mut best_score: u32 = 0;
+        let mut best_is_zero = false;
+        let mut best_sad = u32::MAX;
+        let mut best_origin = (mi_col as u32) | ((mi_row as u32) << 16);
+        for &(dy, dx, votes, sad, origin) in &unique[..unique_len] {
+            let is_zero = dy == 0 && dx == 0;
+            // Slight ZERO_MV preference matches VP9's cheaper ZEROMV signaling.
+            let score = votes + u32::from(is_zero) * 2;
+            let better = score > best_score
+                || (score == best_score && is_zero && !best_is_zero)
+                || (score == best_score && is_zero == best_is_zero && sad < best_sad);
+            if better {
+                best_score = score;
+                best_is_zero = is_zero;
+                best_sad = sad;
+                best_origin = origin;
             }
         }
         for r in mi_row..max_r {
