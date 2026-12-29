@@ -16,6 +16,16 @@ Cross-platform, royalty-free VP9 encoder backend powered by **`wgpu` compute sha
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): hybrid GPU/CPU pipeline, `vp9rs-core v0.2.1` handoff contracts, and compute pass breakdown.
 - [docs/BENCHMARK_PLAN.md](docs/BENCHMARK_PLAN.md): locked `vp9rs v0.2.1` CPU peak baseline (`1080p`, 12 CPU & 4 CPU) and real-GPU validation plan using Colab CLI.
 
+## Real-GPU Status (`Tesla T4`, Vulkan, pure WGSL, `#![forbid(unsafe_code)]`)
+
+Verified on Google Colab `Tesla T4` (driver `580.82.07`, `wgpu 24`):
+
+- **6/6 bit-exact parity checks `OK`** against `vp9rs-core v0.2.1` (`me_sad.wgsl`, `tx8x8_quant.wgsl`, `idct8x8_add.wgsl`, `loopfilter_mask.wgsl`, fused VRAM-resident dense, fused VRAM ping-pong sparse).
+- **Real moving `1080p` (`q=96`, 30 frames):** **`6.92 ms/frame` (`144.5 fps`)** with **`98.3%` zero coefficients** (`35,071 / 2,073,600` non-zero) using VRAM `ref_y` ping-pong + atomic sparse readback (`<= 1 MiB`).
+- **Chroma UV `960x540` (`tx8x8_quant.wgsl`):** **`2.07 ms/frame` (`483.1 fps`)**.
+- **Pass 5 `loopfilter_mask.wgsl` (`1080p`):** **`3.72 ms/frame` (`269.1 fps`)**.
+- **Contract WebM verification:** `PackedFrameAnalysis` (`V9CB`, `472.5 KB/frame`) -> `encode_from_packed_analysis` -> WebM (`1.90 MB`), **`ff_err = 0`, `vpx_err = 0`**.
+
 ## Entry Gate (All Green Against `vp9rs v0.2.1`)
 
 1. [x] **P1/P2 core coding tools complete**:

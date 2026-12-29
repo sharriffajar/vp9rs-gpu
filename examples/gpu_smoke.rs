@@ -226,4 +226,38 @@ fn main() {
         "idct8x8_1080p_reused={idct_ms:.2}ms ({:.1} fps)",
         1000.0 / idct_ms
     );
+
+    // 6. Full fused VRAM-resident (ME + residual + FDCT8x8 + quant + sparse + IDCT8x8 recon)
+    ctx.push_full_vram_ref(&ref_p, pw, ph, pw)
+        .expect("push full ref");
+    let full_p = ctx
+        .run_full_vram_pipeline_next(&cur_p, pw, ph, pw, cfg, 96)
+        .expect("full parity");
+    assert_eq!(full_p.mvs, gpu_mvs, "full ME mismatch!");
+    assert_eq!(full_p.total_nz, sp_p.total_nz, "full nz count mismatch!");
+    println!(
+        "parity_full_vram_256x256=OK nz={}/{}",
+        full_p.total_nz,
+        1024 * 64
+    );
+
+    ctx.push_full_vram_ref(&ref_hd, w, h, w)
+        .expect("push full ref hd");
+    let _ = ctx
+        .run_full_vram_pipeline_next(&cur_hd, w, h, w, cfg, 96)
+        .expect("full warmup");
+    let t_full = Instant::now();
+    let mut full_nz = 0u32;
+    for _ in 0..iters {
+        let f = ctx
+            .run_full_vram_pipeline_next(&cur_hd, w, h, w, cfg, 96)
+            .expect("full bench");
+        full_nz = f.total_nz;
+    }
+    let full_ms = t_full.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+    println!(
+        "full_vram_me_tx_idct_1080p={full_ms:.2}ms ({:.1} fps, nz={full_nz}/{})",
+        1000.0 / full_ms,
+        total_blocks * 64
+    );
 }

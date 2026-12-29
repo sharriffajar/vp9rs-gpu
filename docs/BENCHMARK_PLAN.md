@@ -29,6 +29,22 @@ Pre-`kf_boost=28` snapshot for `draft`/`fast` reference:
 | `quality` (`tx_select + tx_32x32 + intra_modes + kf_boost=48`) | `21,336 ms` | `28.1 fps` | `5.29 MB` | `0.9817` | `35.40 dB` |
 | `libvpx-vp9 -crf 32 -cpu-used 8 -threads 4` | `7,329 ms` | `81.9 fps` | `3.73 MB` | `0.9891` | `38.48 dB` |
 
+## Verified Real-GPU Results (`Tesla T4`, Vulkan, `vp9rs-core v0.2.1`)
+
+All shaders are pure WGSL (`#![forbid(unsafe_code)]`, zero CUDA/NVENC lock-in) and passed bit-exact parity checks against `vp9rs-core v0.2.1`:
+
+| Pass / Pipeline (`1920x1080`, unless noted) | Parity | Time / frame | FPS | Notes |
+| --- | --- | ---: | ---: | --- |
+| Pass 2 `me_sad.wgsl` (per-frame alloc) | `1024/1024 OK` | `9.33 ms` | `107.2 fps` | Initial baseline |
+| Pass 2 `me_sad.wgsl` (buffer reuse) | `1024/1024 OK` | `7.31 ms` | `136.7 fps` | Persistent scratch buffers |
+| Pass 4 `tx8x8_quant.wgsl` (standalone) | `1024/1024 OK` | `12.40 ms` | `80.6 fps` | Uploads/reads 8.3 MB `i32` |
+| Pass 4 `tx8x8_quant.wgsl` (Chroma `960x540`) | `OK` | `2.07 ms` | `483.1 fps` | 8,040 blocks per plane |
+| Pass 4b `idct8x8_add.wgsl` (standalone) | `1024/1024 OK` | `24.04 ms` | `41.6 fps` | 24.9 MB PCIe roundtrip |
+| Pass 5 `loopfilter_mask.wgsl` | `1024/1024 OK` | `3.72 ms` | `269.1 fps` | 8-lane horizontal edge mask |
+| Fused `ME + residual + FDCT8x8 + quant` (dense) | `OK` | `11.23 ms` | `89.1 fps` | Single submit, 8.3 MB readback |
+| Fused VRAM ping-pong + sparse atomic (synthetic) | `OK (1521/65536 nz)` | `2.90 ms` | `344.6 fps` | `cur_y` upload + `<= 1 MiB` sparse |
+| Fused VRAM ping-pong + sparse (real motion, 30f) | `ff_err=0 vpx_err=0` | **`6.92 ms`** | **`144.5 fps`** | **`98.3%` zeros** (`35,071 / 2,073,600`) |
+
 ## GPU Validation Strategy (Colab CLI)
 
 Real GPU tests run on **Colab CLI** (Vulkan/WebGPU backend via `wgpu`) to avoid blocking on headless CPU-only hosts:
