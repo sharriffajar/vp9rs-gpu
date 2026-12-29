@@ -6,9 +6,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod adapter;
 #[cfg(feature = "gpu")]
 pub mod wgpu_backend;
 
+pub use adapter::{
+    gpu_lossy_config, sparse_gpu_to_packed_analysis, ChromaUvCoeffs, SparseLumaFrame,
+};
 pub use vp9rs_core::backend::{
     encode_from_packed_analysis, BlockDecision, EntropyStateSnapshot, PackedCoeffBuffer,
     PackedFrameAnalysis, ZeroCopyFrameDesc,

@@ -1,8 +1,9 @@
 //! Real moving 1080p end-to-end test:
 //! 1. Runs `WgpuContext::run_sparse_pipeline_next` (VRAM ping-pong ME + residual + FDCT8x8 + sparse readback)
 //!    on real moving YUV420p frames (reporting true `total_nz`, PCIe savings, and GPU `ms/frame`).
-//! 2. Runs the locked `vp9rs_core::backend::PackedFrameAnalysis` -> `encode_from_packed_analysis`
-//!    -> `mux_webm_vp9` contract to produce a real `.webm` ready for FFmpeg / `libvpx-vp9` verify.
+//! 2. Feeds GPU `SparseVramFrame` directly through `vp9rs_gpu::sparse_gpu_to_packed_analysis`
+//!    -> `encode_from_packed_analysis` -> `mux_webm_vp9` (zero `CpuAnalysisBackend` on inter frames!)
+//!    to produce a real `.webm` ready for FFmpeg / `libvpx-vp9` verify.
 
 use std::env;
 use std::fs;
@@ -13,7 +14,7 @@ use vp9rs_core::backend::{
 use vp9rs_core::encoder::{LossyConfig, Yuv420Buf, Yuv420Frame};
 use vp9rs_core::webm::{mux_webm_vp9, WebmFrame};
 use vp9rs_gpu::wgpu_backend::WgpuContext;
-use vp9rs_gpu::MeConfig;
+use vp9rs_gpu::{sparse_gpu_to_packed_analysis, MeConfig};
 
 fn gen_moving_frame(width: u32, height: u32, t: u32) -> Yuv420Buf {
     let y_len = (width * height) as usize;
@@ -76,36 +77,96 @@ fn main() {
 
     let frames: Vec<Yuv420Buf> = (0..num_frames).map(|t| gen_moving_frame(w, h, t)).collect();
 
-    // 1. Real moving-sequence GPU sparse ping-pong run
+    // 1. Real moving-sequence GPU sparse ping-pong -> direct adapter -> PackedFrameAnalysis -> WebM
     ctx.push_sparse_ref(&frames[0].y, w, h, w)
         .expect("push ref");
+    let mut cpu_backend = CpuAnalysisBackend;
+    let kf_view = Yuv420Frame {
+        width: w,
+        height: h,
+        y: &frames[0].y,
+        u: &frames[0].u,
+        v: &frames[0].v,
+    };
+    let (kf_analysis, kf_rec) = cpu_backend
+        .analyze_frame(&kf_view, None, lossy_cfg)
+        .expect("analyze keyframe");
+    let kf_packed = PackedFrameAnalysis::from_analysis(&kf_analysis);
+    let kf_pkt = encode_from_packed_analysis(&kf_packed).expect("encode keyframe");
+
+    let mut direct_frames: Vec<WebmFrame> = Vec::with_capacity(num_frames as usize);
+    direct_frames.push(WebmFrame {
+        is_keyframe: true,
+        timestamp_ms: 0,
+        color: kf_pkt,
+        alpha: None,
+    });
+
     let mut total_nz_sum: u64 = 0;
-    let t_gpu = Instant::now();
-    for frame in &frames[1..] {
+    let mut direct_v9cb_bytes: usize = 0;
+    let mut gpu_only_secs = 0.0f64;
+    let mut adapter_enc_secs = 0.0f64;
+
+    for (i, frame) in frames[1..].iter().enumerate() {
+        let t0 = Instant::now();
         let res = ctx
             .run_sparse_pipeline_next(&frame.y, w, h, w, me_cfg, q_idx)
             .expect("sparse gpu");
+        gpu_only_secs += t0.elapsed().as_secs_f64();
         total_nz_sum += u64::from(res.total_nz);
+
+        let t1 = Instant::now();
+        let packed = sparse_gpu_to_packed_analysis(w, h, false, q_idx, &res.as_view(), None)
+            .expect("sparse_gpu_to_packed_analysis");
+        direct_v9cb_bytes += packed.coeffs.to_le_bytes().len();
+        let pkt = encode_from_packed_analysis(&packed).expect("encode gpu packed");
+        adapter_enc_secs += t1.elapsed().as_secs_f64();
+
+        direct_frames.push(WebmFrame {
+            is_keyframe: false,
+            timestamp_ms: ((i + 1) as u64) * 1000 / 30,
+            color: pkt,
+            alpha: None,
+        });
     }
-    let gpu_elapsed = t_gpu.elapsed();
     let inter_count = (num_frames - 1) as f64;
-    let gpu_ms = gpu_elapsed.as_secs_f64() * 1000.0 / inter_count;
+    let gpu_ms = gpu_only_secs * 1000.0 / inter_count;
+    let adapt_ms = adapter_enc_secs * 1000.0 / inter_count;
     let avg_nz = total_nz_sum as f64 / inter_count;
     let dense_coeffs = ((w / 8) * (h / 8) * 64) as f64;
     let sparsity_pct = (1.0 - avg_nz / dense_coeffs) * 100.0;
+    let avg_direct_kb = direct_v9cb_bytes as f64 / inter_count / 1024.0;
+
+    let direct_webm = mux_webm_vp9(w, h, 30, 1, false, &direct_frames).expect("mux direct webm");
+    let direct_path = out_webm.replace(".webm", "_direct_gpu.webm");
+    let direct_path = if direct_path == out_webm {
+        format!("{out_webm}_direct_gpu.webm")
+    } else {
+        direct_path
+    };
+    fs::write(&direct_path, &direct_webm).expect("write direct webm");
     println!(
         "gpu_real_motion_1080p={gpu_ms:.2}ms/frame ({:.1} fps) avg_nz={avg_nz:.0}/{} ({sparsity_pct:.1}% zeros)",
         1000.0 / gpu_ms,
         dense_coeffs as u64
     );
+    println!(
+        "gpu_direct_adapter_1080p={adapt_ms:.2}ms/frame avg_v9cb={avg_direct_kb:.1}KB/frame webm={direct_path} bytes={}",
+        direct_webm.len()
+    );
 
-    // 2. End-to-end PackedFrameAnalysis (V9CB) -> encode_from_packed_analysis -> WebM mux
-    let mut cpu_backend = CpuAnalysisBackend;
+    // 2. Reference CPU PackedFrameAnalysis (V9CB) -> encode_from_packed_analysis -> WebM mux
     let mut webm_frames: Vec<WebmFrame> = Vec::with_capacity(num_frames as usize);
-    let mut prev_rec: Option<Yuv420Buf> = None;
-    let mut total_packed_bytes: usize = 0;
+    let mut prev_rec: Option<Yuv420Buf> = Some(kf_rec);
+    webm_frames.push(WebmFrame {
+        is_keyframe: true,
+        timestamp_ms: 0,
+        color: encode_from_packed_analysis(&kf_packed).expect("encode keyframe"),
+        alpha: None,
+    });
+    let mut total_packed_bytes: usize = kf_packed.coeffs.to_le_bytes().len();
     let t_enc = Instant::now();
-    for (i, frame) in frames.iter().enumerate() {
+    for (i, frame) in frames[1..].iter().enumerate() {
         let f_view = Yuv420Frame {
             width: w,
             height: h,
@@ -113,7 +174,6 @@ fn main() {
             u: &frame.u,
             v: &frame.v,
         };
-        let is_key = i == 0;
         let p_view = prev_rec.as_ref().map(|b| b.as_frame());
         let (analysis, rec) = cpu_backend
             .analyze_frame(&f_view, p_view.as_ref(), lossy_cfg)
@@ -123,15 +183,15 @@ fn main() {
         let pkt = encode_from_packed_analysis(&packed).expect("encode_from_packed_analysis");
         prev_rec = Some(rec);
         webm_frames.push(WebmFrame {
-            is_keyframe: is_key,
-            timestamp_ms: (i as u64) * 1000 / 30,
+            is_keyframe: false,
+            timestamp_ms: ((i + 1) as u64) * 1000 / 30,
             color: pkt,
             alpha: None,
         });
     }
     let webm_bytes = mux_webm_vp9(w, h, 30, 1, false, &webm_frames).expect("mux webm");
     fs::write(out_webm, &webm_bytes).expect("write webm");
-    let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0 / f64::from(num_frames);
+    let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0 / inter_count;
     let avg_v9cb_kb = total_packed_bytes as f64 / f64::from(num_frames) / 1024.0;
     println!(
         "packed_v9cb_e2e_webm={out_webm} bytes={} avg_v9cb={avg_v9cb_kb:.1}KB/frame cpu_contract={enc_ms:.2}ms/frame",

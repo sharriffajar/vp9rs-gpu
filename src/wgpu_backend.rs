@@ -143,6 +143,18 @@ pub struct SparseVramFrame {
     pub entries: Vec<(u32, i32)>,
 }
 
+impl SparseVramFrame {
+    /// Returns a borrowed view compatible with [`crate::sparse_gpu_to_packed_analysis`].
+    #[must_use]
+    pub fn as_view(&self) -> crate::adapter::SparseLumaFrame<'_> {
+        crate::adapter::SparseLumaFrame {
+            mvs: &self.mvs,
+            total_nz: self.total_nz,
+            entries: &self.entries,
+        }
+    }
+}
+
 /// Output of the single-submission VRAM-resident frame pipeline (`Pass 2 -> Pass 3+4`).
 pub struct VramFrameResult {
     pub mvs: Vec<MvCandidate>,

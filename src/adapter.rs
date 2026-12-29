@@ -1,0 +1,457 @@
+//! Direct adapter from GPU sparse VRAM output + chroma UV coefficients to
+//! `vp9rs_core::backend::PackedFrameAnalysis` (bypassing `CpuAnalysisBackend`).
+
+use vp9rs_core::backend::{BlockDecision, FrameAnalysis, PackedFrameAnalysis};
+use vp9rs_core::encoder::LossyConfig;
+
+use crate::{GpuBackendError, MvCandidate};
+
+/// Borrowed view over a GPU sparse 8x8 luma analysis frame.
+#[derive(Debug, Clone, Copy)]
+pub struct SparseLumaFrame<'a> {
+    /// One motion vector candidate per 8x8 luma block (`(width / 8) * (height / 8)`).
+    pub mvs: &'a [MvCandidate],
+    /// Total non-zero coefficients produced by the GPU pass.
+    pub total_nz: u32,
+    /// `(linear_coeff_idx, qcoeff)` pairs where `linear_coeff_idx = blk * 64 + k`.
+    pub entries: &'a [(u32, i32)],
+}
+
+/// Borrowed flat 8x8 quantized chroma UV coefficient planes produced by `tx8x8_quant.wgsl`.
+///
+/// Layout: `(width / 16) * (height / 16)` blocks of 64 `i32` coefficients in raster order.
+#[derive(Debug, Clone, Copy)]
+pub struct ChromaUvCoeffs<'a> {
+    pub u_8: &'a [i32],
+    pub v_8: &'a [i32],
+}
+
+/// Default `LossyConfig` matching the GPU 8x8 fixed-partition (`adaptive_split = false`) path.
+#[must_use]
+pub fn gpu_lossy_config(q_idx: u8, is_keyframe: bool) -> LossyConfig {
+    let mut cfg = LossyConfig::new(q_idx);
+    cfg.tx_8x8 = true;
+    cfg.tx_16x16 = false;
+    cfg.tx_32x32 = false;
+    cfg.tx_select = false;
+    cfg.intra_modes = false;
+    cfg.adaptive_split = false;
+    cfg.inter_me = !is_keyframe;
+    cfg
+}
+
+/// Converts a GPU [`SparseLumaFrame`] and optional [`ChromaUvCoeffs`] into a validated
+/// [`PackedFrameAnalysis`] ready for [`vp9rs_core::backend::encode_from_packed_analysis`].
+///
+/// This bypasses `CpuAnalysisBackend` completely: block partition traversal mirrors
+/// `vp9rs-core`'s `TileEncoder::encode_partition` for `adaptive_split = false`,
+/// converting GPU integer-pel MVs into Q4 (`1/16`-pel) units and emitting sparse
+/// `V9CB` coefficient streams in the exact order expected by `encode_frame_from_cache`.
+pub fn sparse_gpu_to_packed_analysis(
+    width: u32,
+    height: u32,
+    is_keyframe: bool,
+    q_idx: u8,
+    luma: &SparseLumaFrame<'_>,
+    chroma: Option<ChromaUvCoeffs<'_>>,
+) -> Result<PackedFrameAnalysis, GpuBackendError> {
+    if width == 0 || height == 0 || width % 8 != 0 || height % 8 != 0 {
+        return Err(GpuBackendError::InvalidDimensions(format!(
+            "width ({width}) and height ({height}) must be non-zero multiples of 8"
+        )));
+    }
+    if width > 4096 {
+        return Err(GpuBackendError::InvalidDimensions(format!(
+            "width ({width}) exceeds single-tile VP9 limit of 4096"
+        )));
+    }
+    if q_idx == 0 {
+        return Err(GpuBackendError::InvalidDimensions(
+            "q_idx must be in 1..=255 for lossy GPU encoding".to_owned(),
+        ));
+    }
+
+    let mi_cols = (width / 8) as usize;
+    let mi_rows = (height / 8) as usize;
+    let total_y_blocks = mi_cols * mi_rows;
+
+    if !is_keyframe && luma.mvs.len() < total_y_blocks {
+        return Err(GpuBackendError::InvalidDimensions(format!(
+            "luma.mvs too small: got {}, need {total_y_blocks}",
+            luma.mvs.len()
+        )));
+    }
+    if luma.total_nz as usize > luma.entries.len() {
+        return Err(GpuBackendError::ReadbackError(format!(
+            "sparse GPU output overflowed: total_nz={} > entries.len()={}",
+            luma.total_nz,
+            luma.entries.len()
+        )));
+    }
+
+    let uv_bx_count = (width / 16) as usize;
+    let uv_by_count = (height / 16) as usize;
+    let needed_uv = uv_bx_count * uv_by_count * 64;
+    if let Some(uv) = chroma {
+        if uv.u_8.len() < needed_uv || uv.v_8.len() < needed_uv {
+            return Err(GpuBackendError::InvalidDimensions(format!(
+                "chroma UV coeff slices too small: need {needed_uv} i32s each"
+            )));
+        }
+    }
+
+    // Scatter sparse luma entries into raster-ordered 8x8 blocks.
+    let mut y_grid = vec![[0i32; 64]; total_y_blocks];
+    for &(linear_idx, qcoeff) in luma.entries {
+        if qcoeff == 0 {
+            continue;
+        }
+        let blk = (linear_idx / 64) as usize;
+        let k = (linear_idx % 64) as usize;
+        if blk < total_y_blocks {
+            y_grid[blk][k] = qcoeff;
+        }
+    }
+
+    let mut analysis = FrameAnalysis {
+        width,
+        height,
+        is_keyframe,
+        cfg: gpu_lossy_config(q_idx, is_keyframe),
+        mi_cols,
+        mi_rows,
+        splits: Vec::new(),
+        blocks: Vec::new(),
+        y_coeffs_32: Vec::new(),
+        u_coeffs_32: Vec::new(),
+        v_coeffs_32: Vec::new(),
+        y_coeffs_16: Vec::new(),
+        u_coeffs_16: Vec::new(),
+        v_coeffs_16: Vec::new(),
+        y_coeffs_8: Vec::new(),
+        u_coeffs_8: Vec::new(),
+        v_coeffs_8: Vec::new(),
+        y_coeffs_4: Vec::new(),
+        u_coeffs_4: Vec::new(),
+        v_coeffs_4: Vec::new(),
+    };
+
+    let sb_cols = mi_cols.div_ceil(8);
+    let sb_rows = mi_rows.div_ceil(8);
+    let mut leaf_y = Vec::with_capacity(64);
+    let mut leaf_u = Vec::with_capacity(16);
+    let mut leaf_v = Vec::with_capacity(16);
+
+    for sb_row in 0..sb_rows {
+        for sb_col in 0..sb_cols {
+            walk_partition(
+                sb_row * 8,
+                sb_col * 8,
+                8,
+                mi_cols,
+                mi_rows,
+                uv_bx_count,
+                uv_by_count,
+                is_keyframe,
+                luma.mvs,
+                &y_grid,
+                chroma,
+                &mut leaf_y,
+                &mut leaf_u,
+                &mut leaf_v,
+                &mut analysis,
+            );
+        }
+    }
+
+    analysis
+        .validate()
+        .map_err(|e| GpuBackendError::InvalidDimensions(format!("FrameAnalysis invalid: {e}")))?;
+
+    Ok(PackedFrameAnalysis::from_analysis(&analysis))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_partition(
+    mi_row: usize,
+    mi_col: usize,
+    bs_mi: usize,
+    mi_cols: usize,
+    mi_rows: usize,
+    uv_bx_count: usize,
+    uv_by_count: usize,
+    is_keyframe: bool,
+    mvs: &[MvCandidate],
+    y_grid: &[[i32; 64]],
+    chroma: Option<ChromaUvCoeffs<'_>>,
+    leaf_y: &mut Vec<[i32; 64]>,
+    leaf_u: &mut Vec<[i32; 64]>,
+    leaf_v: &mut Vec<[i32; 64]>,
+    out: &mut FrameAnalysis,
+) {
+    if mi_row >= mi_rows || mi_col >= mi_cols {
+        return;
+    }
+
+    let half = bs_mi >> 1;
+    let has_rows = mi_row + half < mi_rows;
+    let has_cols = mi_col + half < mi_cols;
+    let overhangs = mi_row + bs_mi > mi_rows || mi_col + bs_mi > mi_cols;
+
+    // Mirror TileEncoder::encode_partition (VP9 spec 6.4.6):
+    // - Edge blocks where !(has_rows && has_cols) always split when bs_mi > 1.
+    // - Interior blocks with overhangs also split when adaptive_split = false.
+    let do_split = bs_mi > 1 && (!(has_rows && has_cols) || overhangs);
+    if do_split {
+        walk_partition(
+            mi_row,
+            mi_col,
+            half,
+            mi_cols,
+            mi_rows,
+            uv_bx_count,
+            uv_by_count,
+            is_keyframe,
+            mvs,
+            y_grid,
+            chroma,
+            leaf_y,
+            leaf_u,
+            leaf_v,
+            out,
+        );
+        walk_partition(
+            mi_row,
+            mi_col + half,
+            half,
+            mi_cols,
+            mi_rows,
+            uv_bx_count,
+            uv_by_count,
+            is_keyframe,
+            mvs,
+            y_grid,
+            chroma,
+            leaf_y,
+            leaf_u,
+            leaf_v,
+            out,
+        );
+        walk_partition(
+            mi_row + half,
+            mi_col,
+            half,
+            mi_cols,
+            mi_rows,
+            uv_bx_count,
+            uv_by_count,
+            is_keyframe,
+            mvs,
+            y_grid,
+            chroma,
+            leaf_y,
+            leaf_u,
+            leaf_v,
+            out,
+        );
+        walk_partition(
+            mi_row + half,
+            mi_col + half,
+            half,
+            mi_cols,
+            mi_rows,
+            uv_bx_count,
+            uv_by_count,
+            is_keyframe,
+            mvs,
+            y_grid,
+            chroma,
+            leaf_y,
+            leaf_u,
+            leaf_v,
+            out,
+        );
+        return;
+    }
+
+    // Leaf block covering `y_w8 x y_h8` 8x8 luma blocks.
+    let y_w8 = (mi_cols - mi_col).min(bs_mi);
+    let y_h8 = (mi_rows - mi_row).min(bs_mi);
+
+    let (mv_y_q8, mv_x_q8) = if is_keyframe {
+        (0, 0)
+    } else {
+        let mv = mvs[mi_row * mi_cols + mi_col];
+        // vp9rs-core TileEncoder expects Q4 (1/16-pel) units in mv_y_q8/mv_x_q8.
+        (i32::from(mv.dy) * 16, i32::from(mv.dx) * 16)
+    };
+
+    leaf_y.clear();
+    let mut nz_y = false;
+    for by in 0..y_h8 {
+        let row_off = (mi_row + by) * mi_cols;
+        for bx in 0..y_w8 {
+            let blk = y_grid[row_off + mi_col + bx];
+            if !nz_y && blk.iter().any(|&c| c != 0) {
+                nz_y = true;
+            }
+            leaf_y.push(blk);
+        }
+    }
+
+    let use_uv_8 = bs_mi >= 2;
+    let mut nz_u = false;
+    let mut nz_v = false;
+    leaf_u.clear();
+    leaf_v.clear();
+
+    if use_uv_8 {
+        let uv_w8 = y_w8 / 2;
+        let uv_h8 = y_h8 / 2;
+        let uv_r0 = mi_row / 2;
+        let uv_c0 = mi_col / 2;
+        for by in 0..uv_h8 {
+            for bx in 0..uv_w8 {
+                let uy = uv_r0 + by;
+                let ux = uv_c0 + bx;
+                let mut ub = [0i32; 64];
+                let mut vb = [0i32; 64];
+                if let Some(uv) = chroma {
+                    if uy < uv_by_count && ux < uv_bx_count {
+                        let base = (uy * uv_bx_count + ux) * 64;
+                        ub.copy_from_slice(&uv.u_8[base..base + 64]);
+                        vb.copy_from_slice(&uv.v_8[base..base + 64]);
+                    }
+                }
+                if !nz_u && ub.iter().any(|&c| c != 0) {
+                    nz_u = true;
+                }
+                if !nz_v && vb.iter().any(|&c| c != 0) {
+                    nz_v = true;
+                }
+                leaf_u.push(ub);
+                leaf_v.push(vb);
+            }
+        }
+    }
+
+    out.blocks.push(BlockDecision {
+        mv_y_q8,
+        mv_x_q8,
+        nz_y,
+        nz_u,
+        nz_v,
+        has_inter_ref: false,
+        tx_32: false,
+        y_mode: 0,
+        uv_mode: 0,
+    });
+
+    if nz_y || nz_u || nz_v {
+        out.y_coeffs_8.extend_from_slice(leaf_y);
+        if use_uv_8 {
+            out.u_coeffs_8.extend_from_slice(leaf_u);
+            out.v_coeffs_8.extend_from_slice(leaf_v);
+        } else {
+            let uv_blocks_w = y_w8.max(1);
+            let uv_blocks_h = y_h8.max(1);
+            for _ in 0..(uv_blocks_w * uv_blocks_h) {
+                out.u_coeffs_4.push([0i32; 16]);
+                out.v_coeffs_4.push([0i32; 16]);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vp9rs_core::backend::encode_from_packed_analysis;
+    use vp9rs_core::webm::{mux_webm_vp9, WebmFrame};
+
+    #[test]
+    fn adapter_encodes_1080p_key_and_inter_without_cpu_backend() {
+        let (w, h) = (1920u32, 1080u32);
+        let mi_cols = (w / 8) as usize;
+        let mi_rows = (h / 8) as usize;
+        let mvs = vec![
+            MvCandidate {
+                dy: 2,
+                dx: -4,
+                sad: 12
+            };
+            mi_cols * mi_rows
+        ];
+        let uv_len = ((w / 16) * (h / 16) * 64) as usize;
+        let mut u_8 = vec![0i32; uv_len];
+        let mut v_8 = vec![0i32; uv_len];
+        u_8[0] = 3;
+        v_8[64] = -2;
+
+        // Non-zero DC coefficients on a couple of blocks including bottom overhang row.
+        let last_blk = (mi_rows - 1) * mi_cols + (mi_cols - 1);
+        let entries = vec![(0u32, 7i32), (65u32, -3i32), ((last_blk * 64) as u32, 4i32)];
+        let luma = SparseLumaFrame {
+            mvs: &mvs,
+            total_nz: entries.len() as u32,
+            entries: &entries,
+        };
+        let chroma = ChromaUvCoeffs {
+            u_8: &u_8,
+            v_8: &v_8,
+        };
+
+        let kf_packed = sparse_gpu_to_packed_analysis(w, h, true, 96, &luma, Some(chroma))
+            .expect("keyframe adapter");
+        let pf_packed = sparse_gpu_to_packed_analysis(w, h, false, 96, &luma, Some(chroma))
+            .expect("inter adapter");
+
+        let kf_pkt = encode_from_packed_analysis(&kf_packed).expect("encode keyframe");
+        let pf_pkt = encode_from_packed_analysis(&pf_packed).expect("encode inter");
+        assert!(!kf_pkt.is_empty());
+        assert!(!pf_pkt.is_empty());
+
+        let webm = mux_webm_vp9(
+            w,
+            h,
+            30,
+            1,
+            false,
+            &[
+                WebmFrame {
+                    is_keyframe: true,
+                    timestamp_ms: 0,
+                    color: kf_pkt,
+                    alpha: None,
+                },
+                WebmFrame {
+                    is_keyframe: false,
+                    timestamp_ms: 33,
+                    color: pf_pkt,
+                    alpha: None,
+                },
+            ],
+        )
+        .expect("mux webm");
+        assert!(webm.len() > 200);
+    }
+
+    #[test]
+    fn adapter_rejects_sparse_overflow() {
+        let mvs = vec![
+            MvCandidate {
+                dy: 0,
+                dx: 0,
+                sad: 0
+            };
+            16
+        ];
+        let luma = SparseLumaFrame {
+            mvs: &mvs,
+            total_nz: 5,
+            entries: &[(0, 1)],
+        };
+        let err = sparse_gpu_to_packed_analysis(32, 32, false, 96, &luma, None).unwrap_err();
+        assert!(matches!(err, GpuBackendError::ReadbackError(_)));
+    }
+}
