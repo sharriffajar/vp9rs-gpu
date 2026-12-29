@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
 license = "AGPL-3.0-only OR LicenseRef-Commercial"
+repository = "https://github.com/sharriffajar/vp9rs-gpu"
 description = "Cross-platform wgpu compute VP9 encoder backend built on vp9rs-core"
 
 [features]
@@ -11,7 +12,7 @@ default = []
 gpu = ["dep:wgpu", "dep:pollster"]
 
 [dependencies]
-vp9rs-core = { git = "https://github.com/sharriffajar/vp9rs.git", tag = "v0.2.2" }
+vp9rs-core = "0.2"
 wgpu = { version = "24", optional = true }
 pollster = { version = "0.4", optional = true }
 
