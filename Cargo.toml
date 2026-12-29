@@ -3,7 +3,7 @@ name = "vp9rs-gpu"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
-license = "LicenseRef-Commercial"
+license = "AGPL-3.0-only OR LicenseRef-Commercial"
 description = "Cross-platform wgpu compute VP9 encoder backend built on vp9rs-core v0.2.1"
 
 [features]

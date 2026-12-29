@@ -62,5 +62,14 @@ Verified on `AMD Ryzen 3 7320U` (4c/8t, `7.28 GB` RAM, `AMD Radeon(TM) Graphics`
 
 1. Develop and validate **privately** across all target workloads (headless automation, `rustren`, `cef-rs`, WebGPU/cloud rendering) until performance, quality, and API stability are maxed out.
 2. Only after maturity, launch **open-core**:
-   - Keep `vp9rs-core` open-source and royalty-free to drive ecosystem trust and adoption.
-   - License `vp9rs-gpu` commercially (evaluation/personal tier + paid commercial/SDK/SaaS license).
+   - Keep `vp9rs-core` open-source (`MIT OR Apache-2.0`) and royalty-free to drive ecosystem trust and adoption.
+   - Distribute `vp9rs-gpu` under **`AGPL-3.0-only OR LicenseRef-Commercial`**.
+
+## License
+
+Dual-licensed under your choice of:
+
+- **GNU Affero General Public License v3.0 only** ([LICENSE-AGPL-3.0](LICENSE-AGPL-3.0))
+- **Commercial License** ([LICENSE-COMMERCIAL.md](LICENSE-COMMERCIAL.md))
+
+See [LICENSE](LICENSE) and [NOTICE](NOTICE) for details and third-party notices.

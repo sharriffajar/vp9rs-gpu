@@ -1,0 +1,23 @@
+vp9rs-gpu Third-Party Notices
+===============================
+
+Original code and WGSL shaders in `vp9rs-gpu` are dual-licensed under
+`AGPL-3.0-only OR LicenseRef-Commercial` (see `LICENSE`, `LICENSE-AGPL-3.0`,
+and `LICENSE-COMMERCIAL.md`).
+
+`vp9rs-core` Dependency
+-----------------------
+`vp9rs-gpu` builds on `vp9rs-core`, whose original code is separately
+dual-licensed under `MIT OR Apache-2.0`.
+
+Normative VP9 specification tables and reference constants
+----------------------------------------------------------
+Certain numeric probability, quantization, scan-order, and transform constants
+used by `vp9rs-core` (and mirrored where required in `vp9rs-gpu` shaders such
+as 8-tap sub-pixel interpolation filter coefficients) are derived from the
+official `webmproject/libvpx` VP9 reference specification tables.
+
+Those tables are copyright (c) 2010 The WebM project authors and licensed under
+the BSD-3-Clause license. Retain the `vp9rs` `NOTICE` and `LICENSE-BSD` files
+when redistributing `vp9rs-gpu` together with `vp9rs-core` in source or binary
+form.

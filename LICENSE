@@ -1,0 +1,28 @@
+vp9rs-gpu Dual License
+======================
+
+Copyright (c) 2026 sharriffajar
+
+`vp9rs-gpu` is dual-licensed. You may choose to use, copy, modify, or
+distribute this software under EITHER of the following licenses:
+
+1. GNU Affero General Public License v3.0 only (`AGPL-3.0-only`)
+   See `LICENSE-AGPL-3.0` for the full license text.
+
+   Under AGPL-3.0, if you distribute `vp9rs-gpu`, distribute a product
+   incorporating it, or make it available over a network (including SaaS),
+   you must comply with the copyleft and source-availability terms of
+   AGPL-3.0.
+
+2. Commercial License (`LicenseRef-Commercial`)
+   See `LICENSE-COMMERCIAL.md` for details.
+
+   If you want to use `vp9rs-gpu` in proprietary or closed-source
+   applications, SDKs, or network services (SaaS) without being bound by
+   AGPL-3.0, you must obtain a separate commercial license from the
+   copyright holder.
+
+Relationship to `vp9rs-core`
+----------------------------
+`vp9rs-core` remains separately dual-licensed under `MIT OR Apache-2.0`
+(with normative VP9 specification tables under `BSD-3-Clause`; see `NOTICE`).
