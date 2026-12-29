@@ -32,6 +32,14 @@ Verified on Google Colab `Tesla T4` (driver `580.82.07`, `wgpu 24`):
   - **Streaming Resource Footprint (`--stream`, 60f `1080p`, `q=96`):** **`382.1 MiB` peak host RSS** (`391,220 KB`, **`5.3x` lower** than `ffths-run` GOP-parallel CPU `1.97 GiB`), **`124 MiB` peak VRAM** (`78%` GPU util), **`76%` avg CPU** (< 1 core), `3,973.4 ms` steady-state encode (`67.35 ms/f`), exact same **`874,154 B`** output.
 - **Contract WebM verification (CPU ref incl. chroma UV):** `PackedFrameAnalysis` (`V9CB`, `472.5 KB/frame`) -> `encode_from_packed_analysis` -> WebM (`1,993,244 B`), **`ff_err = 0`, `vpx_err = 0`**.
 
+## Cross-Vendor Real-GPU Verification (`AMD Radeon 610M`, RDNA 2, Windows Vulkan)
+
+Verified on `AMD Ryzen 3 7320U` (4c/8t, `7.28 GB` RAM, `AMD Radeon(TM) Graphics`, 2 CU, Driver `32.0.11038.3`, `Vulkan`, `stable-x86_64-pc-windows-gnu`, `ffmpeg 9.0.2`):
+
+- **10/10 bit-exact parity checks `OK`** with **0 errors / 0 warnings** and **0 shader/driver issues**.
+- **`gpu_smoke` (`1080p`):** `sparse_pingpong` **`8.09 ms` (`123.6 fps`)**, `lf_apply_horiz8` **`9.20 ms` (`108.7 fps`)**, `lf_apply_2d` **`9.47 ms` (`105.6 fps`)**, `full_vram_me_tx_idct` **`11.72 ms` (`85.3 fps`)**, `me_reused` `28.06 ms`, `tx8x8_reused` `30.13 ms`, `chroma_uv_tx8x8_960x540` `11.03 ms`, `subpel_me` `76.77 ms` (`13.0 fps`).
+- **`gpu_webm_e2e` (30f synthetic `1080p`, `q=96`, default mode):** GPU luma `329.10 ms/f` (`3.0 fps`, `98.2%` zeros), GPU chroma `15.55 ms/f` (`64.3 fps`), direct adapter + entropy `59.70 ms/f` (`1,554,775 B`), CPU contract `V9CB` `100.78 ms/f` (`1,993,164 B`), **`ff_err = 0`, `vpx_err = 0`** on both outputs.
+
 ## Entry Gate (All Green Against `vp9rs v0.2.1`)
 
 1. [x] **P1/P2 core coding tools complete**:

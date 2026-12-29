@@ -66,6 +66,40 @@ All shaders are pure WGSL (`#![forbid(unsafe_code)]`, zero CUDA/NVENC lock-in) a
 | `vp9rs` CPU (`ffths-run`, `balanced`, 12-core Xeon) | 600f `1080p` `--crf 32` | `1.97 GiB` (`2,060,632 KB`) | `849%` (~8.5 cores) | N/A | N/A | `5.36 s` (`111.9 fps`) |
 | `vp9rs-gpu --stream` (Tesla T4, Vulkan, `q=96`) | 60f `1080p` (`874,154 B`) | **`382.1 MiB`** (`391,220 KB`) | **`76%`** (< 1 core) | **`124 MiB`** (`+124 MiB` delta) | `78%` | `10.30 s` incl. cold `wgpu` init (`3.97 s` encode) |
 
+## Cross-Vendor Real-GPU Results (`AMD Radeon 610M`, RDNA 2, Windows Vulkan)
+
+Host: `DESKTOP-F14S69T`, `AMD Ryzen 3 7320U` (4 cores / 8 threads, `7.28 GB` RAM).  
+GPU: `AMD Radeon(TM) Graphics` (RDNA 2, 2 CU, Driver `32.0.11038.3`, `512 MiB` reported `AdapterRAM`, unified memory).  
+Toolchain: `rustc 1.99.1` (`stable-x86_64-pc-windows-gnu`, `gcc.exe` via winlibs; MSVC `link.exe` absent), `wgpu` `Vulkan` backend, `ffmpeg 9.0.2`.  
+Commits: `vp9rs` `91f23c7`, `vp9rs-gpu` `0d7f38e`. Build: 0 errors, 0 warnings.
+
+### `gpu_smoke` (`1920x1080` unless noted): Radeon 610M (2 CU) vs Tesla T4 (40 SM)
+
+| Pass / Benchmark | Parity | Radeon 610M | Tesla T4 | Ratio |
+| --- | --- | ---: | ---: | ---: |
+| `sparse_pingpong_1080p` | `OK` (`nz=1521/65536` @256) | **`8.09 ms`** (`123.6 fps`) | `2.90 ms` (`344.6 fps`) | `2.8x` |
+| `lf_apply_horiz8_1080p` | `OK` (`65536/65536`) | **`9.20 ms`** (`108.7 fps`) | `3.01 ms` (`332.0 fps`) | `3.1x` |
+| `lf_apply_2d_1080p` | `OK` (`65536/65536`) | **`9.47 ms`** (`105.6 fps`) | `3.08 ms` (`324.5 fps`) | `3.1x` |
+| `full_vram_me_tx_idct_1080p` | `OK` (`nz=1521/65536` @256) | **`11.72 ms`** (`85.3 fps`) | `3.58 ms` (`279.3 fps`) | `3.3x` |
+| `lf_mask_1080p_reused` | `OK` (`1024/1024`) | `8.58 ms` (`116.6 fps`) | `3.72 ms` (`269.1 fps`) | `2.3x` |
+| `me_1080p_reused` | `OK` (`1024/1024`) | `28.06 ms` (`35.6 fps`) | `7.31 ms` (`136.7 fps`) | `3.8x` |
+| `tx8x8_1080p_reused` | `OK` (`1024/1024`) | `30.13 ms` (`33.2 fps`) | `12.40 ms` (`80.6 fps`) | `2.4x` |
+| `idct8x8_1080p_reused` | `OK` (`1024/1024`) | `43.38 ms` (`23.1 fps`) | `24.04 ms` (`41.6 fps`) | `1.8x` |
+| `fused_vram_1080p` | `OK` | `42.22 ms` (`23.7 fps`) | `11.23 ms` (`89.1 fps`) | `3.8x` |
+| `chroma_uv_tx8x8_960x540` | `OK` (`8040` blocks) | `11.03 ms` (`90.6 fps`) | `1.94 ms` (`515.0 fps`) | `5.7x` |
+| `subpel_me_1080p` (8-tap) | `OK` (`1024/1024`) | `76.77 ms` (`13.0 fps`) | `7.83 ms` (`127.7 fps`) | `9.8x` |
+
+### `gpu_webm_e2e` (30f synthetic `1920x1080`, `q=96`, default mode)
+
+| Stage | Time / frame | FPS | Output / Notes |
+| --- | ---: | ---: | --- |
+| `gpu_real_motion_1080p` (closed-loop luma) | `329.10 ms` | `3.0 fps` | `avg_nz=36,493 / 2,073,600` (`98.2%` zeros) |
+| `gpu_chroma_uv_vram_960x540` | `15.55 ms` | `64.3 fps` | `avg_nz=31,957 / 1,029,120` (`96.9%` zeros) |
+| `gpu_direct_adapter_1080p` (adapter + entropy) | `59.70 ms` | `16.8 fps` | `1,554,775 B`, `ff_err=0`, `vpx_err=0` |
+| `packed_v9cb_e2e_webm` (CPU contract) | `100.78 ms` | `9.9 fps` | `1,993,164 B`, `avg_v9cb=472.5 KB/f`, `ff_err=0`, `vpx_err=0` |
+
+Process footprint (default non-`--stream` mode, includes 30-frame preload + CPU ref + `V9CB` contract + Vulkan): wall time `136.28 s`, `PeakWorkingSet64 = 1,606.18 MiB`.
+
 ## GPU Validation Strategy (Colab CLI)
 
 Real GPU tests run on **Colab CLI** (Vulkan/WebGPU backend via `wgpu`) to avoid blocking on headless CPU-only hosts:
