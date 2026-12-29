@@ -825,6 +825,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "vp9rs-core"
 version = "0.2.1"
+source = "git+https://github.com/sharriffajar/vp9rs.git?rev=91f23c7#91f23c7667fb19c3a01d5c00768dcce035247013"
 
 [[package]]
 name = "vp9rs-gpu"

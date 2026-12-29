@@ -823,7 +823,7 @@ impl WgpuContext {
 
         let data = slice.get_mapped_range();
         let mut out = Vec::with_capacity(total_blocks as usize);
-        for chunk in data.chunks_exact(8) {
+        for chunk in data.as_chunks::<8>().0 {
             let packed_mv = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             let sad = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
             out.push(MvCandidate::from_gpu_words(packed_mv, sad));
@@ -950,7 +950,7 @@ impl WgpuContext {
 
         let data = slice.get_mapped_range();
         let mut out = Vec::with_capacity(residuals.len());
-        for chunk in data.chunks_exact(4) {
+        for chunk in data.as_chunks::<4>().0 {
             out.push(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
         }
         drop(data);
@@ -1080,7 +1080,7 @@ impl WgpuContext {
 
         let data = slice.get_mapped_range();
         let mut out = Vec::with_capacity(total_edges as usize);
-        for chunk in data.chunks_exact(4) {
+        for chunk in data.as_chunks::<4>().0 {
             out.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
         }
         drop(data);
@@ -1090,6 +1090,7 @@ impl WgpuContext {
 
     /// Runs Pass 2 (`me_sad.wgsl`) + fused Pass 3+4 (`residual_tx8x8_quant.wgsl`)
     /// in a single VRAM-resident command buffer with zero residual PCIe roundtrip.
+    #[allow(clippy::too_many_arguments)]
     pub fn run_vram_pipeline(
         &mut self,
         cur_y: &[u8],
@@ -1313,7 +1314,7 @@ impl WgpuContext {
 
         let mv_data = mv_slice.get_mapped_range();
         let mut mvs = Vec::with_capacity(total_blocks as usize);
-        for chunk in mv_data.chunks_exact(8) {
+        for chunk in mv_data.as_chunks::<8>().0 {
             let packed_mv = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             let sad = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
             mvs.push(MvCandidate::from_gpu_words(packed_mv, sad));
@@ -1323,7 +1324,7 @@ impl WgpuContext {
 
         let qc_data = qc_slice.get_mapped_range();
         let mut qcoeffs = Vec::with_capacity((total_blocks as usize) * 64);
-        for chunk in qc_data.chunks_exact(4) {
+        for chunk in qc_data.as_chunks::<4>().0 {
             qcoeffs.push(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
         }
         drop(qc_data);
@@ -1624,7 +1625,7 @@ impl WgpuContext {
 
         let mv_data = mv_slice.get_mapped_range();
         let mut mvs = Vec::with_capacity(total_blocks as usize);
-        for chunk in mv_data.chunks_exact(8) {
+        for chunk in mv_data.as_chunks::<8>().0 {
             let packed_mv = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             let sad = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
             mvs.push(MvCandidate::from_gpu_words(packed_mv, sad));
@@ -1640,7 +1641,7 @@ impl WgpuContext {
         let keep = total_nz.min(MAX_SPARSE) as usize;
         let sp_data = sp_slice.get_mapped_range();
         let mut entries = Vec::with_capacity(keep);
-        for chunk in sp_data[..keep * 8].chunks_exact(8) {
+        for chunk in sp_data[..keep * 8].as_chunks::<8>().0 {
             let idx = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             let qc = i32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
             entries.push((idx, qc));
@@ -1783,7 +1784,7 @@ impl WgpuContext {
 
         let data = slice.get_mapped_range();
         let mut out = Vec::with_capacity(pred.len());
-        for chunk in data.chunks_exact(4) {
+        for chunk in data.as_chunks::<4>().0 {
             out.push(chunk[0]);
         }
         drop(data);
@@ -2380,7 +2381,7 @@ impl WgpuContext {
 
         let mv_data = mv_slice.get_mapped_range();
         let mut mvs = Vec::with_capacity(total_blocks as usize);
-        for chunk in mv_data.chunks_exact(8) {
+        for chunk in mv_data.as_chunks::<8>().0 {
             let packed_mv = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             let sad = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
             mvs.push(MvCandidate::from_gpu_words(packed_mv, sad));
@@ -2396,7 +2397,7 @@ impl WgpuContext {
         let keep = total_nz.min(MAX_SPARSE) as usize;
         let sp_data = sp_slice.get_mapped_range();
         let mut entries = Vec::with_capacity(keep);
-        for chunk in sp_data[..keep * 8].chunks_exact(8) {
+        for chunk in sp_data[..keep * 8].as_chunks::<8>().0 {
             let idx = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             let qc = i32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
             entries.push((idx, qc));
@@ -2887,6 +2888,7 @@ impl WgpuContext {
 
     /// Runs VRAM-resident Chroma U+V residual + FDCT8x8 + quantize + sparse atomic output
     /// in a single submission, reading the GPU luma `mv_buf` directly from VRAM with zero MV copy.
+    #[allow(clippy::too_many_arguments)]
     pub fn run_chroma_sparse_next(
         &mut self,
         cur_u: &[u8],

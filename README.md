@@ -1,15 +1,39 @@
 # vp9rs-gpu
 
-Status: **Ready to start** (CPU peak baseline locked at [`vp9rs` `v0.2.1`](https://github.com/sharriffajar/vp9rs/releases/tag/v0.2.1)).  
-Visibility: **Private** until all target use cases are pushed to their limit, then move to **open-core** (open-source `vp9rs-core` + commercial-licensed `vp9rs-gpu`).
+Status: **Active development (cross-vendor 10/10 bit-exact verified on NVIDIA Turing & AMD RDNA 2 Vulkan)**  
+License: **`AGPL-3.0-only OR LicenseRef-Commercial`** (built on [`vp9rs`](https://github.com/sharriffajar/vp9rs) `v0.2.1+`, `MIT OR Apache-2.0`).
 
 ## Goal & Positioning
 
-Cross-platform, royalty-free VP9 encoder backend powered by **`wgpu` compute shaders** (Vulkan, Metal, DX12, WebGPU), built on top of `vp9rs-core` `v0.2.1`.
+Cross-platform, royalty-free VP9 encoder backend powered by **`wgpu` compute shaders** (Vulkan, Metal, DX12, WebGPU), built on top of `vp9rs-core`.
 
 - Avoids vendor lock-in and headless/driver friction of NVENC/QSV/AMF (and covers GPUs without VP9 HW encode).
 - Avoids patent pool risk because VP9 is royalty-free (safe to ship binaries, SDKs, or SaaS).
 - **Primary killer feature:** zero-copy pipeline with `wgpu` renderers (such as `rustren`), keeping rendered frames in VRAM and reading back only compact quantized output to avoid PCIe copy bottlenecks.
+
+## Quick Start
+
+`vp9rs-gpu` pulls `vp9rs-core` directly from GitHub (`rev = "91f23c7"`), so it builds standalone:
+
+```bash
+git clone https://github.com/sharriffajar/vp9rs-gpu.git
+cd vp9rs-gpu
+
+# 1. Run 10/10 bit-exact shader parity checks & 1080p pass benchmarks
+cargo run --release --features gpu --example gpu_smoke
+
+# 2. Run end-to-end 1080p WebM encode (synthetic 30 frames)
+cargo run --release --features gpu --example gpu_webm_e2e -- /tmp/gpu_e2e_1080p.webm 30
+
+# 3. Streaming mode on a raw YUV420 file (1920x1080, low host RAM)
+cargo run --release --features gpu --example gpu_webm_e2e -- /tmp/out.webm 60 /path/to/input.yuv --stream
+```
+
+Windows note: if MSVC `link.exe` is not installed, build with the GNU toolchain:
+
+```powershell
+cargo +stable-x86_64-pc-windows-gnu run --release --features gpu --example gpu_smoke
+```
 
 ## Documentation
 
@@ -57,6 +81,12 @@ Verified on `AMD Ryzen 3 7320U` (4c/8t, `7.28 GB` RAM, `AMD Radeon(TM) Graphics`
    - `FrameAnalysis`, `BlockDecision` (24-byte WGSL-aligned LE layout), `PackedCoeffBuffer` (`V9CB`), `PackedFrameAnalysis`, `EntropyStateSnapshot` (`V9ES`, 984-byte 4-byte-aligned), `AnalysisBackend`, `CpuAnalysisBackend`, `encode_from_analysis`, `encode_from_packed_analysis`.
 4. [x] **Zero-copy input contract defined** (`vp9rs_core::backend`):
    - `GpuPixelFormat`, `PlaneLayout`, `ZeroCopyFrameDesc` (256-byte row alignment for `wgpu`), `ZeroCopyFrameSource`, `read_aligned_rgba_to_yuva420`.
+
+## Known Limitations
+
+- `--stream` currently emits a single keyframe at frame 0 (periodic GOP keyframes are planned for long footage and fast seeking).
+- Encoded VP9 packets are still accumulated in `Vec<WebmFrame>` before final `mux_webm_vp9_into` output (direct per-cluster streaming write is planned for multi-hour videos).
+- CPU entropy coding is currently single-threaded and not yet pipelined in parallel with GPU compute passes.
 
 ## Commercial / Release Plan
 

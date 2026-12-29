@@ -119,7 +119,7 @@ fn main() {
         "fused qcoeff length mismatch"
     );
     // Zero-residual interior blocks (exact shift recovered) must produce all-zero qcoeffs.
-    let interior_idx = 1 * 32 + 1;
+    let interior_idx = 32 + 1;
     let interior_nz = fused_p.qcoeffs[interior_idx * 64..(interior_idx + 1) * 64]
         .iter()
         .any(|&v| v != 0);
@@ -198,7 +198,7 @@ fn main() {
     // Chroma UV 8x8 FDCT+quant reuse (960x540 = 8,100 blocks per plane)
     let uv_blocks = (1920 / 16) * (1080 / 16);
     let uv_res: Vec<i32> = (0..(uv_blocks * 64))
-        .map(|i| ((i as i32 * 19) % 127) - 63)
+        .map(|i| ((i * 19) % 127) - 63)
         .collect();
     let _ = ctx.compute_tx8x8_quant(&uv_res, 96).expect("uv warmup");
     let t_uv = Instant::now();

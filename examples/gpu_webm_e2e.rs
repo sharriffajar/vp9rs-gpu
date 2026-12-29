@@ -57,8 +57,8 @@ fn gen_moving_frame(width: u32, height: u32, t: u32) -> Yuv420Buf {
             let sx = px as i32 - ox;
             let sy = py as i32 - oy;
             let grad = ((px * 255 / width) + (py * 128 / height)) as u8;
-            let box_hit = (sx >= 240 && sx < 760 && sy >= 180 && sy < 620)
-                || (sx >= 1000 && sx < 1520 && sy >= 320 && sy < 780);
+            let box_hit = ((240..760).contains(&sx) && (180..620).contains(&sy))
+                || ((1000..1520).contains(&sx) && (320..780).contains(&sy));
             let pattern = if box_hit {
                 (((sx ^ sy) * 3) & 0x7F) as u8 + 100
             } else {
