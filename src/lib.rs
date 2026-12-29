@@ -39,6 +39,82 @@ pub const LOOPFILTER_MASK_WGSL: &str = include_str!("../shaders/loopfilter_mask.
 /// Embedded WGSL source for Pass 5b (bit-exact horizontal `filter8` deblocking pass).
 pub const LOOPFILTER_APPLY_WGSL: &str = include_str!("../shaders/loopfilter_apply.wgsl");
 
+/// Exact CPU reference matching `shaders/loopfilter_apply.wgsl` (VP9 `filter8` horizontal edges).
+pub fn cpu_reference_lf_apply(
+    plane: &[u8],
+    width: u32,
+    height: u32,
+    stride: u32,
+    lim: u8,
+    mblim: u16,
+    hev_thr: u8,
+) -> Vec<u8> {
+    let mut dst = plane.to_vec();
+    let s = stride as usize;
+    let lim_i = i32::from(lim);
+    let mblim_i = i32::from(mblim);
+    let hev_i = i32::from(hev_thr);
+    let signed_char = |v: i32| (v << 24) >> 24;
+
+    let mut y = 8usize;
+    while y + 3 < height as usize {
+        for x in 0..width as usize {
+            let p3 = i32::from(plane[(y - 4) * s + x]);
+            let p2 = i32::from(plane[(y - 3) * s + x]);
+            let p1 = i32::from(plane[(y - 2) * s + x]);
+            let p0 = i32::from(plane[(y - 1) * s + x]);
+            let q0 = i32::from(plane[y * s + x]);
+            let q1 = i32::from(plane[(y + 1) * s + x]);
+            let q2 = i32::from(plane[(y + 2) * s + x]);
+            let q3 = i32::from(plane[(y + 3) * s + x]);
+
+            let ok = (p3 - p2).abs() <= lim_i
+                && (p2 - p1).abs() <= lim_i
+                && (p1 - p0).abs() <= lim_i
+                && (q3 - q2).abs() <= lim_i
+                && (q2 - q1).abs() <= lim_i
+                && (q1 - q0).abs() <= lim_i
+                && ((p0 - q0).abs() * 2 + ((p1 - q1).abs() >> 1)) <= mblim_i;
+            if !ok {
+                continue;
+            }
+            let hev = (p1 - p0).abs() > hev_i || (q1 - q0).abs() > hev_i;
+            let flat = (p1 - p0).abs() <= 1
+                && (q1 - q0).abs() <= 1
+                && (p2 - p0).abs() <= 1
+                && (q2 - q0).abs() <= 1
+                && (p3 - p0).abs() <= 1
+                && (q3 - q0).abs() <= 1;
+            if !flat {
+                let ps1 = p1 - 128;
+                let ps0 = p0 - 128;
+                let qs0 = q0 - 128;
+                let qs1 = q1 - 128;
+                let mut filt = if hev { signed_char(ps1 - qs1) } else { 0 };
+                filt = signed_char(filt + 3 * (qs0 - ps0));
+                let f1 = signed_char(filt + 4) >> 3;
+                let f2 = signed_char(filt + 3) >> 3;
+                dst[y * s + x] = (qs0 - f1 + 128).clamp(0, 255) as u8;
+                dst[(y - 1) * s + x] = (ps0 + f2 + 128).clamp(0, 255) as u8;
+                if !hev {
+                    let outer = (f1 + 1) >> 1;
+                    dst[(y + 1) * s + x] = (qs1 - outer + 128).clamp(0, 255) as u8;
+                    dst[(y - 2) * s + x] = (ps1 + outer + 128).clamp(0, 255) as u8;
+                }
+            } else {
+                dst[(y - 3) * s + x] = ((p3 + p3 + p3 + 2 * p2 + p1 + p0 + q0 + 4) >> 3) as u8;
+                dst[(y - 2) * s + x] = ((p3 + p3 + p2 + 2 * p1 + p0 + q0 + q1 + 4) >> 3) as u8;
+                dst[(y - 1) * s + x] = ((p3 + p2 + p1 + 2 * p0 + q0 + q1 + q2 + 4) >> 3) as u8;
+                dst[y * s + x] = ((p2 + p1 + p0 + 2 * q0 + q1 + q2 + q3 + 4) >> 3) as u8;
+                dst[(y + 1) * s + x] = ((p1 + p0 + q0 + 2 * q1 + q2 + q3 + q3 + 4) >> 3) as u8;
+                dst[(y + 2) * s + x] = ((p0 + q0 + q1 + 2 * q2 + q3 + q3 + q3 + 4) >> 3) as u8;
+            }
+        }
+        y += 8;
+    }
+    dst
+}
+
 /// Exact CPU reference matching `shaders/idct8x8_add.wgsl` (`vp9rs_core::encoder::idct8x8_add`).
 pub fn cpu_reference_idct8x8_add(dequant: &[i32], pred: &[u8]) -> Vec<u8> {
     let mut out = vec![0u8; pred.len()];

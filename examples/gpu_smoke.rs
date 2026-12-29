@@ -3,8 +3,8 @@
 use std::time::Instant;
 use vp9rs_gpu::wgpu_backend::WgpuContext;
 use vp9rs_gpu::{
-    cpu_reference_idct8x8_add, cpu_reference_lf_mask, cpu_reference_me_grid,
-    cpu_reference_tx8x8_quant, MeConfig,
+    cpu_reference_idct8x8_add, cpu_reference_lf_apply, cpu_reference_lf_mask,
+    cpu_reference_me_grid, cpu_reference_tx8x8_quant, MeConfig,
 };
 
 fn main() {
@@ -259,5 +259,31 @@ fn main() {
         "full_vram_me_tx_idct_1080p={full_ms:.2}ms ({:.1} fps, nz={full_nz}/{})",
         1000.0 / full_ms,
         total_blocks * 64
+    );
+
+    // 7. Pass 5b horizontal filter8 deblocking parity + 1080p timing
+    let cpu_lf_out = cpu_reference_lf_apply(&cur_p, pw, ph, pw, 16, 48, 1);
+    let gpu_lf_out = ctx
+        .compute_lf_apply(&cur_p, pw, ph, pw, 16, 48, 1)
+        .expect("gpu lf_apply");
+    assert_eq!(
+        cpu_lf_out, gpu_lf_out,
+        "Pass 5b loopfilter_apply parity mismatch!"
+    );
+    println!("parity_pass5b_lf_apply=OK pixels={}", gpu_lf_out.len());
+
+    let _ = ctx
+        .compute_lf_apply(&cur_hd, w, h, w, 16, 48, 1)
+        .expect("lf_apply warmup");
+    let t_lfa = Instant::now();
+    for _ in 0..iters {
+        let _ = ctx
+            .compute_lf_apply(&cur_hd, w, h, w, 16, 48, 1)
+            .expect("lf_apply bench");
+    }
+    let lfa_ms = t_lfa.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+    println!(
+        "lf_apply_horiz8_1080p={lfa_ms:.2}ms ({:.1} fps)",
+        1000.0 / lfa_ms
     );
 }

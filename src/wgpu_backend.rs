@@ -2,8 +2,8 @@
 
 use crate::{
     pack_bytes_u32, validate_me_inputs, GpuBackendError, MeConfig, MvCandidate, IDCT8X8_ADD_WGSL,
-    LOOPFILTER_MASK_WGSL, ME_SAD_WGSL, RESIDUAL_TX8X8_QUANT_SPARSE_WGSL, RESIDUAL_TX8X8_QUANT_WGSL,
-    TX8X8_QUANT_WGSL, VRAM_FULL_8X8_WGSL,
+    LOOPFILTER_APPLY_WGSL, LOOPFILTER_MASK_WGSL, ME_SAD_WGSL, RESIDUAL_TX8X8_QUANT_SPARSE_WGSL,
+    RESIDUAL_TX8X8_QUANT_WGSL, TX8X8_QUANT_WGSL, VRAM_FULL_8X8_WGSL,
 };
 use std::borrow::Cow;
 use wgpu::util::DeviceExt;
@@ -58,6 +58,17 @@ struct FullVramScratch {
     me_bg_ba: wgpu::BindGroup,
     full_bg_ab: wgpu::BindGroup,
     full_bg_ba: wgpu::BindGroup,
+}
+
+struct LfApplyScratch {
+    width: u32,
+    height: u32,
+    stride: u32,
+    params_buf: wgpu::Buffer,
+    src_buf: wgpu::Buffer,
+    dst_buf: wgpu::Buffer,
+    staging_buf: wgpu::Buffer,
+    bg: wgpu::BindGroup,
 }
 
 struct LfScratch {
@@ -144,6 +155,8 @@ pub struct WgpuContext {
     idct_bgl: wgpu::BindGroupLayout,
     full_pipeline: wgpu::ComputePipeline,
     full_bgl: wgpu::BindGroupLayout,
+    lf_apply_pipeline: wgpu::ComputePipeline,
+    lf_apply_bgl: wgpu::BindGroupLayout,
     me_scratch: Option<MeScratch>,
     tx_scratch: Option<TxScratch>,
     lf_scratch: Option<LfScratch>,
@@ -151,6 +164,7 @@ pub struct WgpuContext {
     sparse_scratch: Option<SparseScratch>,
     idct_scratch: Option<IdctScratch>,
     full_scratch: Option<FullVramScratch>,
+    lf_apply_scratch: Option<LfApplyScratch>,
 }
 
 fn bgl_entry(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLayoutEntry {
@@ -413,6 +427,33 @@ impl WgpuContext {
             cache: None,
         });
 
+        // Pass 5b: Bit-exact horizontal filter8 deblocking
+        let lf_apply_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("loopfilter_apply.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(LOOPFILTER_APPLY_WGSL)),
+        });
+        let lf_apply_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("lf_apply bgl"),
+            entries: &[
+                bgl_entry(0, wgpu::BufferBindingType::Uniform),
+                bgl_entry(1, wgpu::BufferBindingType::Storage { read_only: true }),
+                bgl_entry(2, wgpu::BufferBindingType::Storage { read_only: false }),
+            ],
+        });
+        let lf_apply_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("lf_apply pl"),
+            bind_group_layouts: &[&lf_apply_bgl],
+            push_constant_ranges: &[],
+        });
+        let lf_apply_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("lf_apply pipeline"),
+            layout: Some(&lf_apply_pl),
+            module: &lf_apply_shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
         Ok(Self {
             adapter_name: info.name,
             backend: format!("{:?}", info.backend),
@@ -432,6 +473,8 @@ impl WgpuContext {
             idct_bgl,
             full_pipeline,
             full_bgl,
+            lf_apply_pipeline,
+            lf_apply_bgl,
             me_scratch: None,
             tx_scratch: None,
             lf_scratch: None,
@@ -439,6 +482,7 @@ impl WgpuContext {
             sparse_scratch: None,
             idct_scratch: None,
             full_scratch: None,
+            lf_apply_scratch: None,
         })
     }
 
@@ -1893,5 +1937,137 @@ impl WgpuContext {
             total_nz,
             entries,
         })
+    }
+
+    /// Runs Pass 5b (`loopfilter_apply.wgsl`) horizontal `filter8` deblocking on the GPU.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_lf_apply(
+        &mut self,
+        plane: &[u8],
+        width: u32,
+        height: u32,
+        stride: u32,
+        lim: u8,
+        mblim: u16,
+        hev_thr: u8,
+    ) -> Result<Vec<u8>, GpuBackendError> {
+        validate_me_inputs(plane, plane, width, height, stride)?;
+        let blocks_x = width / 8;
+        let blocks_y = height / 8;
+        let total_edges = blocks_x * blocks_y;
+        let out_byte_len = (stride as u64) * (height as u64);
+        let params: [u32; 8] = [
+            width,
+            height,
+            stride,
+            blocks_x,
+            blocks_y,
+            u32::from(lim),
+            u32::from(mblim),
+            u32::from(hev_thr),
+        ];
+        let params_bytes = u32_slice_to_le_bytes(&params);
+        let plane_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(plane));
+
+        let need_alloc = !matches!(
+            &self.lf_apply_scratch,
+            Some(s) if s.width == width && s.height == height && s.stride == stride
+        );
+        if need_alloc {
+            let params_buf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("lf_apply params"),
+                    contents: &params_bytes,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                });
+            let src_buf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("lf_apply src"),
+                    contents: &plane_bytes,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                });
+            let dst_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("lf_apply dst"),
+                size: out_byte_len,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let staging_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("lf_apply staging"),
+                size: out_byte_len,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("lf_apply bg"),
+                layout: &self.lf_apply_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: src_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: dst_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            self.lf_apply_scratch = Some(LfApplyScratch {
+                width,
+                height,
+                stride,
+                params_buf,
+                src_buf,
+                dst_buf,
+                staging_buf,
+                bg,
+            });
+        } else if let Some(s) = &self.lf_apply_scratch {
+            self.queue.write_buffer(&s.params_buf, 0, &params_bytes);
+            self.queue.write_buffer(&s.src_buf, 0, &plane_bytes);
+        }
+
+        let s = self
+            .lf_apply_scratch
+            .as_ref()
+            .expect("lf_apply_scratch init");
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("lf_apply encoder"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("lf_apply pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.lf_apply_pipeline);
+            pass.set_bind_group(0, &s.bg, &[]);
+            pass.dispatch_workgroups(total_edges.div_ceil(64), 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&s.dst_buf, 0, &s.staging_buf, 0, out_byte_len);
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = s.staging_buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        rx.recv()
+            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
+            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
+
+        let data = slice.get_mapped_range();
+        let out = data[..plane.len()].to_vec();
+        drop(data);
+        s.staging_buf.unmap();
+        Ok(out)
     }
 }
