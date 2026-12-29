@@ -1,7 +1,8 @@
 //! Real moving 1080p end-to-end test:
 //! 1. Runs `WgpuContext::run_sparse_pipeline_next` (VRAM ping-pong ME + residual + FDCT8x8 + sparse readback)
-//!    plus GPU `compute_tx8x8_quant` for full-color Chroma UV (`960x540`, `8,040` blocks per plane).
-//! 2. Feeds GPU `SparseVramFrame` + GPU Chroma UV directly through
+//!    plus VRAM-resident `WgpuContext::run_chroma_sparse_next` (U+V residual + FDCT8x8 + sparse atomic
+//!    output reading luma `mv_buf` directly from VRAM, single submit).
+//! 2. Feeds GPU `SparseVramFrame` + sparse GPU Chroma UV directly through
 //!    `sparse_gpu_to_frame_analysis_with_scratch` -> `encode_from_analysis` -> `mux_webm_vp9`
 //!    (zero `CpuAnalysisBackend` on inter frames, zero `V9CB` pack/unpack roundtrip!)
 //!    to produce a real full-color `.webm` ready for FFmpeg / `libvpx-vp9` verify.
@@ -18,41 +19,22 @@ use vp9rs_core::webm::{mux_webm_vp9, WebmFrame};
 use vp9rs_gpu::wgpu_backend::WgpuContext;
 use vp9rs_gpu::{
     sparse_gpu_to_frame_analysis_with_scratch, AdapterScratch, ChromaUvCoeffs, MeConfig,
-    MvCandidate,
 };
 
-fn build_chroma_residuals(
-    cur: &[u8],
-    prev: &[u8],
-    uv_w: usize,
-    uv_h: usize,
-    luma_mi_cols: usize,
-    mvs: &[MvCandidate],
-    out: &mut Vec<i32>,
-) {
-    let bx_count = uv_w / 8;
-    let by_count = uv_h / 8;
-    out.clear();
-    out.resize(bx_count * by_count * 64, 0);
-    let max_x = uv_w as i32 - 8;
-    let max_y = uv_h as i32 - 8;
+fn scatter_sparse(entries: &[(u32, i32)], grid: &mut [i32]) {
+    for &(idx, qc) in entries {
+        let i = idx as usize;
+        if i < grid.len() {
+            grid[i] = qc;
+        }
+    }
+}
 
-    for by in 0..by_count {
-        let y0 = by * 8;
-        for bx in 0..bx_count {
-            let x0 = bx * 8;
-            let mv = mvs[(by * 2) * luma_mi_cols + (bx * 2)];
-            let ry0 = (y0 as i32 + i32::from(mv.dy) / 2).clamp(0, max_y) as usize;
-            let rx0 = (x0 as i32 + i32::from(mv.dx) / 2).clamp(0, max_x) as usize;
-            let dst_base = (by * bx_count + bx) * 64;
-            for r in 0..8 {
-                let c_off = (y0 + r) * uv_w + x0;
-                let r_off = (ry0 + r) * uv_w + rx0;
-                for c in 0..8 {
-                    out[dst_base + r * 8 + c] =
-                        i32::from(cur[c_off + c]) - i32::from(prev[r_off + c]);
-                }
-            }
+fn clear_sparse(entries: &[(u32, i32)], grid: &mut [i32]) {
+    for &(idx, _) in entries {
+        let i = idx as usize;
+        if i < grid.len() {
+            grid[i] = 0;
         }
     }
 }
@@ -118,9 +100,14 @@ fn main() {
 
     let frames: Vec<Yuv420Buf> = (0..num_frames).map(|t| gen_moving_frame(w, h, t)).collect();
 
-    // 1. Real moving-sequence GPU sparse ping-pong -> direct adapter -> PackedFrameAnalysis -> WebM
+    // 1. Real moving-sequence GPU sparse ping-pong -> direct adapter -> FrameAnalysis -> WebM
+    let uv_w = w / 2;
+    let uv_h = h / 2;
+    let luma_bx = w / 8;
     ctx.push_sparse_ref(&frames[0].y, w, h, w)
         .expect("push ref");
+    ctx.push_chroma_sparse_ref(&frames[0].u, &frames[0].v, uv_w, uv_h, uv_w, luma_bx)
+        .expect("push chroma ref");
     let mut cpu_backend = CpuAnalysisBackend;
     let kf_view = Yuv420Frame {
         width: w,
@@ -144,18 +131,16 @@ fn main() {
     });
 
     let mut total_nz_sum: u64 = 0;
+    let mut chroma_nz_sum: u64 = 0;
     let mut gpu_luma_secs = 0.0f64;
     let mut gpu_chroma_secs = 0.0f64;
     let mut adapter_enc_secs = 0.0f64;
     let mut scratch = AdapterScratch::new();
-    let mut u_res = Vec::<i32>::new();
-    let mut v_res = Vec::<i32>::new();
-    let uv_w = (w / 2) as usize;
-    let uv_h = (h / 2) as usize;
-    let luma_mi_cols = (w / 8) as usize;
+    let uv_len = ((uv_w / 8) * (uv_h / 8) * 64) as usize;
+    let mut u_q_grid = vec![0i32; uv_len];
+    let mut v_q_grid = vec![0i32; uv_len];
 
     for (i, frame) in frames[1..].iter().enumerate() {
-        let prev = &frames[i];
         let t0 = Instant::now();
         let res = ctx
             .run_sparse_pipeline_next(&frame.y, w, h, w, me_cfg, q_idx)
@@ -164,33 +149,15 @@ fn main() {
         total_nz_sum += u64::from(res.total_nz);
 
         let tc = Instant::now();
-        build_chroma_residuals(
-            &frame.u,
-            &prev.u,
-            uv_w,
-            uv_h,
-            luma_mi_cols,
-            &res.mvs,
-            &mut u_res,
-        );
-        build_chroma_residuals(
-            &frame.v,
-            &prev.v,
-            uv_w,
-            uv_h,
-            luma_mi_cols,
-            &res.mvs,
-            &mut v_res,
-        );
-        let u_q = ctx
-            .compute_tx8x8_quant(&u_res, q_idx)
-            .expect("gpu chroma u tx8x8");
-        let v_q = ctx
-            .compute_tx8x8_quant(&v_res, q_idx)
-            .expect("gpu chroma v tx8x8");
+        let chroma_res = ctx
+            .run_chroma_sparse_next(&frame.u, &frame.v, uv_w, uv_h, uv_w, luma_bx, q_idx)
+            .expect("gpu chroma sparse uv");
         gpu_chroma_secs += tc.elapsed().as_secs_f64();
+        chroma_nz_sum += u64::from(chroma_res.total_nz);
 
         let t1 = Instant::now();
+        scatter_sparse(&chroma_res.u_entries, &mut u_q_grid);
+        scatter_sparse(&chroma_res.v_entries, &mut v_q_grid);
         let analysis = sparse_gpu_to_frame_analysis_with_scratch(
             w,
             h,
@@ -198,12 +165,14 @@ fn main() {
             q_idx,
             &res.as_view(),
             Some(ChromaUvCoeffs {
-                u_8: &u_q,
-                v_8: &v_q,
+                u_8: &u_q_grid,
+                v_8: &v_q_grid,
             }),
             &mut scratch,
         )
         .expect("sparse_gpu_to_frame_analysis_with_scratch");
+        clear_sparse(&chroma_res.u_entries, &mut u_q_grid);
+        clear_sparse(&chroma_res.v_entries, &mut v_q_grid);
         let pkt = encode_from_analysis(&analysis).expect("encode gpu analysis");
         adapter_enc_secs += t1.elapsed().as_secs_f64();
 
@@ -219,8 +188,11 @@ fn main() {
     let chroma_ms = gpu_chroma_secs * 1000.0 / inter_count;
     let adapt_ms = adapter_enc_secs * 1000.0 / inter_count;
     let avg_nz = total_nz_sum as f64 / inter_count;
+    let avg_c_nz = chroma_nz_sum as f64 / inter_count;
     let dense_coeffs = ((w / 8) * (h / 8) * 64) as f64;
+    let dense_c_coeffs = ((uv_w / 8) * (uv_h / 8) * 64 * 2) as f64;
     let sparsity_pct = (1.0 - avg_nz / dense_coeffs) * 100.0;
+    let c_sparsity_pct = (1.0 - avg_c_nz / dense_c_coeffs) * 100.0;
 
     let direct_webm = mux_webm_vp9(w, h, 30, 1, false, &direct_frames).expect("mux direct webm");
     let direct_path = out_webm.replace(".webm", "_direct_gpu.webm");
@@ -236,8 +208,9 @@ fn main() {
         dense_coeffs as u64
     );
     println!(
-        "gpu_chroma_uv_960x540={chroma_ms:.2}ms/frame ({:.1} fps, U+V residual+tx8x8)",
-        1000.0 / chroma_ms
+        "gpu_chroma_uv_vram_960x540={chroma_ms:.2}ms/frame ({:.1} fps) avg_nz={avg_c_nz:.0}/{} ({c_sparsity_pct:.1}% zeros)",
+        1000.0 / chroma_ms,
+        dense_c_coeffs as u64
     );
     println!(
         "gpu_direct_adapter_1080p={adapt_ms:.2}ms/frame (zero-roundtrip+scratch+entropy) webm={direct_path} bytes={}",

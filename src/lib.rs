@@ -32,6 +32,9 @@ pub const RESIDUAL_TX8X8_QUANT_WGSL: &str = include_str!("../shaders/residual_tx
 pub const RESIDUAL_TX8X8_QUANT_SPARSE_WGSL: &str =
     include_str!("../shaders/residual_tx8x8_quant_sparse.wgsl");
 
+/// Embedded WGSL source for VRAM-resident chroma UV residual + FDCT8x8 + quantize + sparse output.
+pub const CHROMA_UV_SPARSE_WGSL: &str = include_str!("../shaders/chroma_uv_sparse.wgsl");
+
 /// Embedded WGSL source for fused Pass 3+4+4b (VRAM-resident residual + FDCT8x8 + quant + IDCT8x8 recon).
 pub const VRAM_FULL_8X8_WGSL: &str = include_str!("../shaders/vram_full_8x8.wgsl");
 
