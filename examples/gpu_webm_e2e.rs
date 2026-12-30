@@ -133,6 +133,12 @@ fn main() {
     let lossy_cfg = LossyConfig::new(q_idx);
 
     let mut ctx = WgpuContext::new().expect("wgpu init");
+    if ctx.is_software_adapter && std::env::var_os("VP9RS_GPU_ALLOW_SOFTWARE").is_none() {
+        panic!(
+            "refusing software adapter '{}' ({}) for GPU e2e benchmark; configure hardware Vulkan ICD (e.g. scripts/colab_setup_vulkan.sh) or set VP9RS_GPU_ALLOW_SOFTWARE=1",
+            ctx.adapter_name, ctx.backend
+        );
+    }
     let uv_w = w / 2;
     let uv_h = h / 2;
     let luma_bx = w / 8;

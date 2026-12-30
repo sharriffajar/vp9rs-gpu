@@ -9,6 +9,12 @@ use vp9rs_gpu::{
 
 fn main() {
     let mut ctx = WgpuContext::new().expect("failed to initialize wgpu context");
+    if ctx.is_software_adapter && std::env::var_os("VP9RS_GPU_ALLOW_SOFTWARE").is_none() {
+        panic!(
+            "refusing software adapter '{}' ({}) for GPU smoke benchmark; configure hardware Vulkan ICD (e.g. scripts/colab_setup_vulkan.sh) or set VP9RS_GPU_ALLOW_SOFTWARE=1",
+            ctx.adapter_name, ctx.backend
+        );
+    }
     println!("adapter={} backend={}", ctx.adapter_name, ctx.backend);
 
     // 1. Parity checks at 256x256

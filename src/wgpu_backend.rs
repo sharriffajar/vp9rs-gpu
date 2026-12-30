@@ -237,6 +237,7 @@ pub struct VramFrameResult {
 pub struct WgpuContext {
     pub adapter_name: String,
     pub backend: String,
+    pub is_software_adapter: bool,
     device: wgpu::Device,
     queue: wgpu::Queue,
     me_pipeline: wgpu::ComputePipeline,
@@ -648,6 +649,7 @@ impl WgpuContext {
         Ok(Self {
             adapter_name: info.name,
             backend: format!("{:?}", info.backend),
+            is_software_adapter: info.device_type == wgpu::DeviceType::Cpu,
             device,
             queue,
             me_pipeline,
