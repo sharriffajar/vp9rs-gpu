@@ -432,6 +432,11 @@ fn sparse_gpu_to_frame_analysis_inner(
     let mut cfg = gpu_lossy_config(q_idx, is_keyframe);
     cfg.adaptive_split = adaptive_splits.is_some();
     cfg.subpel_me = subpel_mv;
+    let est_leaves = if let Some(s) = adaptive_splits {
+        (s.len() * 3).max(total_y_blocks / 16).min(total_y_blocks)
+    } else {
+        (mi_cols.div_ceil(8) * mi_rows.div_ceil(8)).max(1)
+    };
     let mut analysis = FrameAnalysis {
         width,
         height,
@@ -440,16 +445,24 @@ fn sparse_gpu_to_frame_analysis_inner(
         mi_cols,
         mi_rows,
         splits: adaptive_splits.map(<[bool]>::to_vec).unwrap_or_default(),
-        blocks: Vec::new(),
+        blocks: Vec::with_capacity(est_leaves),
         y_coeffs_32: Vec::new(),
         u_coeffs_32: Vec::new(),
         v_coeffs_32: Vec::new(),
         y_coeffs_16: Vec::new(),
         u_coeffs_16: Vec::new(),
         v_coeffs_16: Vec::new(),
-        y_coeffs_8: Vec::new(),
-        u_coeffs_8: Vec::new(),
-        v_coeffs_8: Vec::new(),
+        y_coeffs_8: Vec::with_capacity(total_y_blocks),
+        u_coeffs_8: Vec::with_capacity(if chroma.is_some() {
+            uv_bx_count * uv_by_count
+        } else {
+            0
+        }),
+        v_coeffs_8: Vec::with_capacity(if chroma.is_some() {
+            uv_bx_count * uv_by_count
+        } else {
+            0
+        }),
         y_coeffs_4: Vec::new(),
         u_coeffs_4: Vec::new(),
         v_coeffs_4: Vec::new(),
