@@ -25,16 +25,22 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy (all targets + gpu feature)
-        run: cargo clippy --all-targets --features gpu -- -D warnings
+        run: cargo clippy --locked --all-targets --features gpu -- -D warnings
 
       - name: Clippy (no default features)
-        run: cargo clippy --all-targets --no-default-features -- -D warnings
+        run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
 
       - name: Build examples (gpu feature)
-        run: cargo build --release --features gpu --examples
+        run: cargo build --locked --release --features gpu --examples
 
-      - name: Unit tests
-        run: cargo test --features gpu
+      - name: Unit tests (gpu feature)
+        run: cargo test --locked --features gpu
 
-      - name: Documentation
-        run: cargo doc --no-deps --features gpu
+      - name: Unit tests (no default features)
+        run: cargo test --locked --no-default-features
+
+      - name: Documentation (gpu feature)
+        run: cargo doc --locked --no-deps --features gpu
+
+      - name: Documentation (no default features)
+        run: cargo doc --locked --no-deps --no-default-features
