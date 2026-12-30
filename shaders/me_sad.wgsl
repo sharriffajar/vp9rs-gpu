@@ -64,7 +64,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let max_x = i32(params.width) - 8;
     let max_y = i32(params.height) - 8;
-    let r = params.search_range;
+    // Clamp and round down to even so stride-2 search always visits dy=0 / dx=0.
+    let r = (clamp(params.search_range, 0, 128) / 2) * 2;
 
     var best_sad = sad_8x8(x0, y0, x0, y0);
     var best_dy: i32 = 0;
