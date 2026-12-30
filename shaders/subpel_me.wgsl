@@ -161,9 +161,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let half_dy = array<i32, 8>(-4, 4, 0, 0, -4, -4, 4, 4);
     let half_dx = array<i32, 8>(0, 0, -4, 4, -4, 4, -4, 4);
     if (best_sad > 0u) {
+        let base_my8 = best_my8;
+        let base_mx8 = best_mx8;
         for (var i: u32 = 0u; i < 8u; i = i + 1u) {
-            let cy = best_my8 + half_dy[i];
-            let cx = best_mx8 + half_dx[i];
+            let cy = base_my8 + half_dy[i];
+            let cx = base_mx8 + half_dx[i];
             let s = sad_subpel_8x8(x0, y0, cy, cx);
             if (s < best_sad) {
                 best_sad = s;
@@ -177,9 +179,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let q_dy = array<i32, 8>(-2, 2, 0, 0, -2, -2, 2, 2);
     let q_dx = array<i32, 8>(0, 0, -2, 2, -2, 2, -2, 2);
     if (best_sad > 0u) {
+        let base_my8 = best_my8;
+        let base_mx8 = best_mx8;
         for (var i: u32 = 0u; i < 8u; i = i + 1u) {
-            let cy = best_my8 + q_dy[i];
-            let cx = best_mx8 + q_dx[i];
+            let cy = base_my8 + q_dy[i];
+            let cx = base_mx8 + q_dx[i];
             let s = sad_subpel_8x8(x0, y0, cy, cx);
             if (s < best_sad) {
                 best_sad = s;
