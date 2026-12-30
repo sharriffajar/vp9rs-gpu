@@ -408,15 +408,19 @@ fn sparse_gpu_to_frame_analysis_inner(
     if scratch.y_grid.len() != total_y_blocks {
         scratch.y_grid.resize(total_y_blocks, [0i32; 64]);
     }
-    for &(linear_idx, qcoeff) in luma.entries {
+    let active_entries = &luma.entries[..(luma.total_nz as usize).min(luma.entries.len())];
+    for &(linear_idx, qcoeff) in active_entries {
         if qcoeff == 0 {
             continue;
         }
         let blk = (linear_idx / 64) as usize;
         let k = (linear_idx % 64) as usize;
-        if blk < total_y_blocks {
-            scratch.y_grid[blk][k] = qcoeff;
+        if blk >= total_y_blocks {
+            return Err(GpuBackendError::InvalidDimensions(format!(
+                "sparse luma block index out of range: blk={blk} >= total_y_blocks={total_y_blocks}"
+            )));
         }
+        scratch.y_grid[blk][k] = qcoeff;
     }
 
     let mut cfg = gpu_lossy_config(q_idx, is_keyframe);
@@ -485,7 +489,7 @@ fn sparse_gpu_to_frame_analysis_inner(
     }
 
     // Sparse reset: clear only touched blocks instead of zeroing the entire 8.3 MB grid.
-    for &(linear_idx, qcoeff) in luma.entries {
+    for &(linear_idx, qcoeff) in active_entries {
         if qcoeff == 0 {
             continue;
         }

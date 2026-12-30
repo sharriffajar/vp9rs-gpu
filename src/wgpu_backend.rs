@@ -2909,6 +2909,21 @@ impl WgpuContext {
     ) -> Result<SparseChromaFrame, GpuBackendError> {
         const MAX_CHROMA_SPARSE: u32 = 262_144;
         const PLANE_V_FLAG: u32 = 0x8000_0000;
+        if q_idx == 0 {
+            return Err(GpuBackendError::InvalidDimensions(
+                "q_idx must be in 1..=255 for lossy GPU chroma path".to_owned(),
+            ));
+        }
+        let needed = (uv_stride as usize)
+            .checked_mul(uv_h as usize)
+            .ok_or_else(|| {
+                GpuBackendError::InvalidDimensions("chroma plane size overflow".to_owned())
+            })?;
+        if cur_u.len() < needed || cur_v.len() < needed {
+            return Err(GpuBackendError::InvalidDimensions(format!(
+                "chroma input buffers too small: need {needed} bytes each"
+            )));
+        }
         self.ensure_chroma_sparse_scratch(uv_w, uv_h, uv_stride, luma_blocks_x, MAX_CHROMA_SPARSE)?;
 
         let uv_blocks_x = uv_w / 8;
@@ -3367,6 +3382,21 @@ impl WgpuContext {
         const PLANE_V_FLAG: u32 = 0x8000_0000;
         const USE_LEAF_FLAG: u32 = 0x4000_0000;
         const USE_SUBPEL_FLAG: u32 = 0x2000_0000;
+        if q_idx == 0 {
+            return Err(GpuBackendError::InvalidDimensions(
+                "q_idx must be in 1..=255 for lossy GPU chroma path".to_owned(),
+            ));
+        }
+        let needed = (uv_stride as usize)
+            .checked_mul(uv_h as usize)
+            .ok_or_else(|| {
+                GpuBackendError::InvalidDimensions("chroma plane size overflow".to_owned())
+            })?;
+        if cur_u.len() < needed || cur_v.len() < needed {
+            return Err(GpuBackendError::InvalidDimensions(format!(
+                "chroma input buffers too small: need {needed} bytes each"
+            )));
+        }
         let mode_flag = (if use_leaf_origins { USE_LEAF_FLAG } else { 0 })
             | (if use_subpel { USE_SUBPEL_FLAG } else { 0 });
         self.ensure_chroma_full_scratch(uv_w, uv_h, uv_stride, luma_blocks_x, MAX_CHROMA_SPARSE)?;
