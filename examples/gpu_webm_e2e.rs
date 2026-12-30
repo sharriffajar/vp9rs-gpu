@@ -127,7 +127,8 @@ fn main() {
         .unwrap_or("/tmp/gpu_e2e_1080p.webm");
     let num_frames: u32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(20);
     let input_yuv = args.get(3).map(String::as_str);
-    let stream_only = args.get(4).is_some_and(|s| s == "--stream");
+    let stream_only = args.iter().any(|s| s == "--stream");
+    let fast_entropy = args.iter().any(|s| s == "--fast-entropy");
     let (w, h) = (1920u32, 1080u32);
     let q_idx: u8 = 96;
     let me_cfg = MeConfig { search_range: 8 };
@@ -210,21 +211,25 @@ fn main() {
                         };
                         scatter_sparse(&chroma_res.u_entries, &mut u_q_grid);
                         scatter_sparse(&chroma_res.v_entries, &mut v_q_grid);
-                        let analysis = sparse_gpu_to_frame_analysis_adaptive_subpel_with_scratch(
-                            w,
-                            h,
-                            false,
-                            q_idx,
-                            &res.as_view(),
-                            Some(ChromaUvCoeffs {
-                                u_8: &u_q_grid,
-                                v_8: &v_q_grid,
-                            }),
-                            &splits,
-                            &leaf_origins,
-                            &mut scratch,
-                        )
-                        .expect("adapter");
+                        let mut analysis =
+                            sparse_gpu_to_frame_analysis_adaptive_subpel_with_scratch(
+                                w,
+                                h,
+                                false,
+                                q_idx,
+                                &res.as_view(),
+                                Some(ChromaUvCoeffs {
+                                    u_8: &u_q_grid,
+                                    v_8: &v_q_grid,
+                                }),
+                                &splits,
+                                &leaf_origins,
+                                &mut scratch,
+                            )
+                            .expect("adapter");
+                        if fast_entropy {
+                            analysis.cfg.adaptive_probs = false;
+                        }
                         clear_sparse(&chroma_res.u_entries, &mut u_q_grid);
                         clear_sparse(&chroma_res.v_entries, &mut v_q_grid);
                         let pkt = encode_from_analysis(&analysis).expect("encode");
