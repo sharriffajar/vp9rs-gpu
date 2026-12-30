@@ -409,13 +409,19 @@ fn sparse_gpu_to_frame_analysis_inner(
         scratch.y_grid.resize(total_y_blocks, [0i32; 64]);
     }
     let active_entries = &luma.entries[..(luma.total_nz as usize).min(luma.entries.len())];
-    for &(linear_idx, qcoeff) in active_entries {
+    for (i, &(linear_idx, qcoeff)) in active_entries.iter().enumerate() {
         if qcoeff == 0 {
             continue;
         }
         let blk = (linear_idx / 64) as usize;
         let k = (linear_idx % 64) as usize;
         if blk >= total_y_blocks {
+            // Reset entries already written before returning error.
+            for &(prev_idx, prev_q) in &active_entries[..i] {
+                if prev_q != 0 {
+                    scratch.y_grid[(prev_idx / 64) as usize][(prev_idx % 64) as usize] = 0;
+                }
+            }
             return Err(GpuBackendError::InvalidDimensions(format!(
                 "sparse luma block index out of range: blk={blk} >= total_y_blocks={total_y_blocks}"
             )));
@@ -462,9 +468,10 @@ fn sparse_gpu_to_frame_analysis_inner(
     }
 
     let mut split_idx = 0usize;
-    for sb_row in 0..sb_rows {
+    let mut walk_res: Result<(), GpuBackendError> = Ok(());
+    'outer: for sb_row in 0..sb_rows {
         for sb_col in 0..sb_cols {
-            walk_partition(
+            if let Err(e) = walk_partition(
                 sb_row * 8,
                 sb_col * 8,
                 8,
@@ -484,11 +491,14 @@ fn sparse_gpu_to_frame_analysis_inner(
                 &mut scratch.leaf_u,
                 &mut scratch.leaf_v,
                 &mut analysis,
-            )?;
+            ) {
+                walk_res = Err(e);
+                break 'outer;
+            }
         }
     }
 
-    // Sparse reset: clear only touched blocks instead of zeroing the entire 8.3 MB grid.
+    // Sparse reset: ALWAYS clear touched blocks even if walk_partition returned Err.
     for &(linear_idx, qcoeff) in active_entries {
         if qcoeff == 0 {
             continue;
@@ -499,6 +509,7 @@ fn sparse_gpu_to_frame_analysis_inner(
             scratch.y_grid[blk][k] = 0;
         }
     }
+    walk_res?;
 
     analysis
         .validate()
@@ -954,5 +965,47 @@ mod tests {
         assert!(analysis.cfg.adaptive_split);
         let pkt = vp9rs_core::backend::encode_from_analysis(&analysis).expect("encode adaptive");
         assert!(!pkt.is_empty());
+    }
+
+    #[test]
+    fn adapter_rejects_truncated_splits_and_leaf_origins_without_dirtying_scratch() {
+        let (w, h) = (64u32, 64u32);
+        let mvs = vec![MvCandidate::from_gpu_words(0, 0); 64];
+        let entries = vec![(0u32, 12i32)];
+        let luma = SparseLumaFrame {
+            mvs: &mvs,
+            total_nz: 1,
+            entries: &entries,
+        };
+        let mut scratch = AdapterScratch::new();
+        // Truncated adaptive_splits: root splits (true) but no child split decisions.
+        let res = sparse_gpu_to_frame_analysis_adaptive_with_scratch(
+            w,
+            h,
+            false,
+            96,
+            &luma,
+            None,
+            &[true],
+            &vec![0u32; 64],
+            &mut scratch,
+        );
+        assert!(res.is_err());
+        assert_eq!(scratch.y_grid[0][0], 0, "y_grid must be reset on Err");
+
+        // Truncated leaf_origins.
+        let res2 = sparse_gpu_to_frame_analysis_adaptive_with_scratch(
+            w,
+            h,
+            false,
+            96,
+            &luma,
+            None,
+            &[false],
+            &[],
+            &mut scratch,
+        );
+        assert!(res2.is_err());
+        assert_eq!(scratch.y_grid[0][0], 0, "y_grid must be reset on Err");
     }
 }
