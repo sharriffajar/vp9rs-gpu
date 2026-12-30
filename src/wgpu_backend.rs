@@ -1501,7 +1501,7 @@ impl WgpuContext {
         height: u32,
         stride: u32,
     ) -> Result<(), GpuBackendError> {
-        const MAX_SPARSE: u32 = 131_072; // 1 MiB sparse readback cap
+        const MAX_SPARSE: u32 = 1_048_576; // 8 MiB sparse readback cap
         validate_me_inputs(ref_y, ref_y, width, height, stride)?;
         self.ensure_sparse_scratch(width, height, stride, MAX_SPARSE);
         let ref_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(ref_y));
@@ -1523,7 +1523,7 @@ impl WgpuContext {
         cfg: MeConfig,
         q_idx: u8,
     ) -> Result<SparseVramFrame, GpuBackendError> {
-        const MAX_SPARSE: u32 = 131_072; // 1 MiB sparse readback cap
+        const MAX_SPARSE: u32 = 1_048_576; // 8 MiB sparse readback cap
         validate_me_inputs(cur_y, cur_y, width, height, stride)?;
         self.ensure_sparse_scratch(width, height, stride, MAX_SPARSE);
 
@@ -2038,7 +2038,7 @@ impl WgpuContext {
         height: u32,
         stride: u32,
     ) -> Result<(), GpuBackendError> {
-        const MAX_SPARSE: u32 = 131_072;
+        const MAX_SPARSE: u32 = 1_048_576;
         validate_me_inputs(ref_y, ref_y, width, height, stride)?;
         self.ensure_full_scratch(width, height, stride, MAX_SPARSE);
         let ref_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(ref_y));
@@ -2115,7 +2115,7 @@ impl WgpuContext {
         cfg: MeConfig,
         with_subpel: bool,
     ) -> Result<Vec<MvCandidate>, GpuBackendError> {
-        const MAX_SPARSE: u32 = 131_072;
+        const MAX_SPARSE: u32 = 1_048_576;
         validate_me_inputs(cur_y, cur_y, width, height, stride)?;
         self.ensure_full_scratch(width, height, stride, MAX_SPARSE);
 
@@ -2264,7 +2264,7 @@ impl WgpuContext {
         run_me: bool,
         subpel_mode: bool,
     ) -> Result<SparseVramFrame, GpuBackendError> {
-        const MAX_SPARSE: u32 = 131_072;
+        const MAX_SPARSE: u32 = 1_048_576;
         if run_me {
             validate_me_inputs(cur_y, cur_y, width, height, stride)?;
         }
@@ -2872,7 +2872,7 @@ impl WgpuContext {
         uv_stride: u32,
         luma_blocks_x: u32,
     ) -> Result<(), GpuBackendError> {
-        const MAX_CHROMA_SPARSE: u32 = 65_536; // 512 KiB shared cap for U+V
+        const MAX_CHROMA_SPARSE: u32 = 262_144; // 2 MiB shared cap for U+V
         self.ensure_chroma_sparse_scratch(uv_w, uv_h, uv_stride, luma_blocks_x, MAX_CHROMA_SPARSE)?;
         let u_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(ref_u));
         let v_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(ref_v));
@@ -2899,7 +2899,7 @@ impl WgpuContext {
         luma_blocks_x: u32,
         q_idx: u8,
     ) -> Result<SparseChromaFrame, GpuBackendError> {
-        const MAX_CHROMA_SPARSE: u32 = 65_536;
+        const MAX_CHROMA_SPARSE: u32 = 262_144;
         const PLANE_V_FLAG: u32 = 0x8000_0000;
         self.ensure_chroma_sparse_scratch(uv_w, uv_h, uv_stride, luma_blocks_x, MAX_CHROMA_SPARSE)?;
 
@@ -3256,7 +3256,7 @@ impl WgpuContext {
         uv_stride: u32,
         luma_blocks_x: u32,
     ) -> Result<(), GpuBackendError> {
-        const MAX_CHROMA_SPARSE: u32 = 65_536;
+        const MAX_CHROMA_SPARSE: u32 = 262_144;
         self.ensure_chroma_full_scratch(uv_w, uv_h, uv_stride, luma_blocks_x, MAX_CHROMA_SPARSE)?;
         let u_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(ref_u));
         let v_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(ref_v));
@@ -3360,7 +3360,7 @@ impl WgpuContext {
         use_leaf_origins: bool,
         use_subpel: bool,
     ) -> Result<SparseChromaFrame, GpuBackendError> {
-        const MAX_CHROMA_SPARSE: u32 = 65_536;
+        const MAX_CHROMA_SPARSE: u32 = 262_144;
         const PLANE_V_FLAG: u32 = 0x8000_0000;
         const USE_LEAF_FLAG: u32 = 0x4000_0000;
         const USE_SUBPEL_FLAG: u32 = 0x2000_0000;

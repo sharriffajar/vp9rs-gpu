@@ -1,8 +1,8 @@
 # vp9rs-gpu Benchmark & Validation Plan
 
-## Locked CPU Peak Baseline (`vp9rs v0.2.1` + `ffths-run f07eeff`)
+## Public CPU Baseline (`vp9rs-core v0.2.3` + `ffths-run`)
 
-Fixture: `rustren-showreel.mp4` (`1920x1080`, 600 frames, 30 fps, `--crf 32`, `GOP 60`).  
+Fixture: [Xiph.org Derf's Test Media `park_joy_1080p50.y4m`](https://media.xiph.org/video/derf/y4m/park_joy_1080p50.y4m) (`1920x1080`, 500 frames, 50 fps, `--crf 32`, `GOP 60`, `sha256: fff79a02056bf94ef032394895ffb6354df961e6609693bf98ed77ef00a14886`).  
 Host: `Intel(R) Xeon(R) CPU E5-2630 v4 @ 2.20GHz` (12 cores, AVX2/FMA/BMI2, 16 MiB L3).  
 Build: `RUSTFLAGS="-C target-cpu=native"`, `ffths-run` work-stealing GOP queue.  
 Verification: `ff_err = 0`, `vpx_err = 0` on every row.
@@ -11,23 +11,21 @@ Verification: `ff_err = 0`, `vpx_err = 0` on every row.
 
 | Preset / Config | Time | FPS | Size | SSIM | PSNR avg |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `draft` (`--fast --no-lf`, `kf_boost=28`) | `3,575 ms` | `167.8 fps` | `5.57 MB` | `0.9797` | `35.30 dB` |
-| `fast` (`--fast`, `kf_boost=28`) | `4,735 ms` | `126.7 fps` | `5.46 MB` | `0.9803` | `35.35 dB` |
-| `balanced` *(default, `kf_boost=28`)* | `5,263 ms` | `114.0 fps` | `5.38 MB` | `0.9818` | `35.38 dB` |
-| `quality` (`tx_select + tx_32x32 + intra_modes + kf_boost=48`) | `9,812 ms` | `61.1 fps` | `5.29 MB` | `0.9817` | `35.40 dB` |
-| `libvpx-vp9 -crf 32 -cpu-used 8 -threads 12` | `7,813 ms` | `76.8 fps` | `3.73 MB` | `0.9891` | `38.48 dB` |
+| `draft` | `10,612 ms` | `47.1 fps` | `151.86 MB` | `0.8762` | `33.12 dB` |
+| `fast` | `11,830 ms` | `42.3 fps` | `138.76 MB` | `0.9036` | `33.92 dB` |
+| `balanced` *(default)* | `12,606 ms` | `39.7 fps` | `137.06 MB` | `0.9077` | `33.99 dB` |
+| `quality` | `15,587 ms` | `32.1 fps` | `137.41 MB` | `0.9057` | `33.94 dB` |
+| `libvpx-vp9 -crf 32 -cpu-used 8 -threads 12` | `16,482 ms` | `30.3 fps` | `96.13 MB` | `0.9377` | `35.70 dB` |
 
 ### 4 CPU (`taskset -c 0-3`)
 
-Pre-`kf_boost=28` snapshot for `draft`/`fast` reference:
-
 | Preset / Config | Time | FPS | Size | SSIM | PSNR avg |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `draft` (`--fast --no-lf`) | `8,231 ms` | `72.9 fps` | `5.43 MB` | `0.9775` | `35.12 dB` |
-| `fast` (`--fast`) | `11,080 ms` | `54.2 fps` | `5.31 MB` | `0.9781` | `35.19 dB` |
-| `balanced` *(default, `kf_boost=28`)* | `11,838 ms` | `50.7 fps` | `5.38 MB` | `0.9818` | `35.38 dB` |
-| `quality` (`tx_select + tx_32x32 + intra_modes + kf_boost=48`) | `21,336 ms` | `28.1 fps` | `5.29 MB` | `0.9817` | `35.40 dB` |
-| `libvpx-vp9 -crf 32 -cpu-used 8 -threads 4` | `7,329 ms` | `81.9 fps` | `3.73 MB` | `0.9891` | `38.48 dB` |
+| `draft` | `19,276 ms` | `25.9 fps` | `151.86 MB` | `0.8762` | `33.12 dB` |
+| `fast` | `22,515 ms` | `22.2 fps` | `138.76 MB` | `0.9036` | `33.92 dB` |
+| `balanced` *(default)* | `21,904 ms` | `22.8 fps` | `137.06 MB` | `0.9077` | `33.99 dB` |
+| `quality` | `25,964 ms` | `19.3 fps` | `137.41 MB` | `0.9057` | `33.94 dB` |
+| `libvpx-vp9 -crf 32 -cpu-used 8 -threads 4` | `22,930 ms` | `21.8 fps` | `96.13 MB` | `0.9377` | `35.70 dB` |
 
 ## Verified Real-GPU Results (`Tesla T4`, Vulkan, `vp9rs-core v0.2.1`)
 
@@ -48,23 +46,18 @@ All shaders are pure WGSL (`#![forbid(unsafe_code)]`, zero CUDA/NVENC lock-in) a
 | **Direct GPU full-color YUV420 -> `AdapterScratch` -> WebM (30f, CPU UV res)** | `ff_err=0 vpx_err=0` | `5.87 + 6.38 + 35.27 ms` | `21.0 fps` (1-thr CPU entropy) | `1,284,335 B` (vs `106.42 ms` CPU contract) |
 | **VRAM-resident `chroma_uv_sparse.wgsl` (`960x540` U+V, single submit)** | **exact byte match** | **`2.55 ms`** | **`392.7 fps`** | **`97.1%` zeros** (`29,507 / 1,029,120`), **`2.50x` faster** than `6.38 ms` |
 | **Full VRAM YUV420 GPU (`luma + chroma U+V`) -> WebM (30f synthetic)** | `ff_err=0 vpx_err=0` | `6.43 + 2.55 ms` GPU | `111.4 fps` GPU | `1,284,335 B` (`+ 46.25 ms` 1-thr CPU entropy) |
-| **Real `rustren-showreel` 60f (open-loop, mismatched MV)** | `ff_err=0 vpx_err=0` | `5.27 + 1.88 ms` GPU | `139.9 fps` GPU | SSIM `0.8847`, PSNR `21.66 dB` (drift diagnosed) |
-| Real `rustren-showreel` 60f (closed-loop Y + SB MV + `kf_rec`) | `ff_err=0 vpx_err=0` | `9.53 + 2.62 ms` GPU | `82.3 fps` GPU | SSIM `0.9729`, PSNR `34.65 dB` (`U 42.95 / V 39.56`) |
-| Real `rustren-showreel` 60f (closed-loop Y+U+V + overhang fix) | `ff_err=0 vpx_err=0` | `9.85 + 3.06 ms` GPU | `77.5 fps` GPU | SSIM `0.9761`, PSNR `34.82 dB` (`U 45.83 / V 42.18`), `1,231,324 B` |
-| Real `rustren-showreel` 60f (+ GPU `adaptive_split` `64->32->16`) | `ff_err=0 vpx_err=0` | `11.91 + 3.22 ms` GPU | `66.1 fps` GPU | SSIM `0.9778`, PSNR `34.97 dB` (`Y 33.41`), `1,261,222 B` |
-| Real `rustren-showreel` 60f (+ majority-vote `ZERO_MV` leaf MV) | `ff_err=0 vpx_err=0` | `21.33 + 4.09 ms` | `+ 22.64 ms` entropy | SSIM `0.9815`, PSNR `35.05 dB`, `915,080 B` (`-27.4%`) |
-| **Real `rustren-showreel` 60f (+ 8-tap sub-pixel ME, `quarter-pel`)** | **`ff_err=0 vpx_err=0`** | **`22.31 + 2.81 ms`** | **`+ 21.25 ms` entropy** | **SSIM `0.9812`, PSNR `35.06 dB` (`Y 33.48`, `min 27.06`), `874,154 B` (`+4.3%` vs CPU!)** |
+| **Public `park_joy_1080p50` 60f (`MAX_SPARSE=1M`, `q=96`)** | **`ff_err=0 vpx_err=0`** | **`36.13 + 5.80 ms`** | **`+ 164.14 ms` entropy** | **SSIM `0.9127`, PSNR `35.94 dB` (`min 34.10`), `17,626,149 B` (`-17.6%` vs `V9CB`)** |
+| **Public `park_joy_1080p50` 60f CPU contract `V9CB`** | **`ff_err=0 vpx_err=0`** | `332.28 ms/f` | `avg_v9cb=2.49 MB/f` | SSIM `0.9436`, PSNR `38.11 dB` (`min 37.11`), `21,389,487 B` |
 | **Full fused `ME + res + FDCT + quant + sparse + IDCT recon`** | **`OK (1521/65536 nz)`** | **`3.58 ms`** | **`279.3 fps`** | **Latest T4 run (`subpel_me` suite)** |
 | **Pass 2b `subpel_me.wgsl` (8-tap half->quarter pel)** | **`1024/1024 OK`** | **`7.83 ms`** | **`127.7 fps`** | **Bit-exact vs `refine_subpel_8tap`** |
 | **Pass 5b `loopfilter_apply.wgsl` (`horiz8`)** | **`65536/65536 OK`** | **`3.01 ms`** | **`332.0 fps`** | **Race-free bit-exact `filter8`** |
 | **Pass 5c 2D `vert->horiz` `filter8` (single submit)** | **`65536/65536 OK`** | **`3.08 ms`** | **`324.5 fps`** | **Full 2D deblocking in VRAM** |
 
-### Peak Host RAM, CPU & VRAM Footprint (`1920x1080`, `rustren-showreel`)
+### Peak Host RAM, CPU & VRAM Footprint (`park_joy_1080p50`, 60f, Tesla T4 Vulkan)
 
 | Backend / Mode | Workload | Peak Host RSS | Avg CPU | Peak VRAM | GPU Util | Wall Time |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `vp9rs` CPU (`ffths-run`, `balanced`, 12-core Xeon) | 600f `1080p` `--crf 32` | `1.97 GiB` (`2,060,632 KB`) | `849%` (~8.5 cores) | N/A | N/A | `5.36 s` (`111.9 fps`) |
-| `vp9rs-gpu --stream` (Tesla T4, Vulkan, `q=96`) | 60f `1080p` (`874,154 B`) | **`382.1 MiB`** (`391,220 KB`) | **`76%`** (< 1 core) | **`124 MiB`** (`+124 MiB` delta) | `78%` | `10.30 s` incl. cold `wgpu` init (`3.97 s` encode) |
+| `vp9rs-gpu --stream` (Tesla T4, Vulkan, `q=96`) | 60f `park_joy_1080p50` (`17,626,149 B`) | **`427.1 MiB`** (`437,348 KB`) | **`71%`** (< 1 core) | **`132 MiB`** (`+132 MiB` delta) | `87%` | `31.53 s` incl. cold `wgpu` init (`17.80 s` encode) |
 
 ## Cross-Vendor Real-GPU Results (`AMD Radeon 610M`, RDNA 2, Windows Vulkan)
 
