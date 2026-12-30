@@ -2401,9 +2401,7 @@ impl WgpuContext {
             pass.set_bind_group(0, full_bg, &[]);
             pass.dispatch_workgroups(groups, 1, 1);
         }
-        if run_me {
-            encoder.copy_buffer_to_buffer(&s.mv_buf, 0, &s.mv_staging, 0, mv_bytes_len);
-        }
+        encoder.copy_buffer_to_buffer(&s.mv_buf, 0, &s.mv_staging, 0, mv_bytes_len);
         encoder.copy_buffer_to_buffer(&s.count_buf, 0, &s.count_staging, 0, 4);
         encoder.copy_buffer_to_buffer(&s.sparse_buf, 0, &s.sparse_staging, 0, sparse_bytes_len);
         self.queue.submit(Some(encoder.finish()));
