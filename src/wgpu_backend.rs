@@ -2836,15 +2836,15 @@ impl WgpuContext {
         luma_blocks_x: u32,
         max_sparse: u32,
     ) -> Result<(), GpuBackendError> {
-        let luma_mv = if let Some(fs) = self.full_scratch.as_ref() {
-            &fs.mv_buf
+        let luma_mv = if let Some(ss) = self.sparse_scratch.as_ref() {
+            &ss.mv_buf
         } else {
             &self
-                .sparse_scratch
+                .full_scratch
                 .as_ref()
                 .ok_or_else(|| {
                     GpuBackendError::DeviceError(
-                        "call push_full_vram_ref or push_sparse_ref before chroma sparse pipeline"
+                        "call push_sparse_ref or push_full_vram_ref before chroma sparse pipeline"
                             .to_owned(),
                     )
                 })?
@@ -3078,7 +3078,6 @@ impl WgpuContext {
             .as_mut()
             .expect("chroma_sparse_scratch init");
         let flip = s.flip;
-        s.flip = !flip;
 
         if !flip {
             self.queue.write_buffer(&s.u_slot_a, 0, &u_bytes);
@@ -3175,6 +3174,7 @@ impl WgpuContext {
         }
         drop(sp_data);
         s.sparse_staging.unmap();
+        s.flip = !flip;
 
         Ok(SparseChromaFrame {
             total_nz,
@@ -3545,7 +3545,6 @@ impl WgpuContext {
             .as_mut()
             .expect("chroma_full_scratch init");
         let flip = s.flip;
-        s.flip = !flip;
 
         self.queue.write_buffer(&s.u_slot_a, 0, &u_bytes);
         self.queue.write_buffer(&s.v_slot_a, 0, &v_bytes);
@@ -3636,6 +3635,7 @@ impl WgpuContext {
         }
         drop(sp_data);
         s.sparse_staging.unmap();
+        s.flip = !flip;
 
         Ok(SparseChromaFrame {
             total_nz,
