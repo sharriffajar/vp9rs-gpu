@@ -1,7 +1,7 @@
 //! `wgpu` compute execution backend for `vp9rs-gpu` with persistent buffer reuse.
 
 use crate::{
-    pack_bytes_u32, validate_me_inputs, GpuBackendError, MeConfig, MvCandidate, IDCT8X8_ADD_WGSL,
+    validate_me_inputs, GpuBackendError, MeConfig, MvCandidate, IDCT8X8_ADD_WGSL,
     LOOPFILTER_APPLY_VERT_WGSL, LOOPFILTER_APPLY_WGSL, LOOPFILTER_MASK_WGSL, ME_SAD_WGSL,
     RESIDUAL_TX8X8_QUANT_SPARSE_WGSL, RESIDUAL_TX8X8_QUANT_WGSL, TX8X8_QUANT_WGSL,
     VRAM_FULL_8X8_WGSL,
@@ -285,6 +285,19 @@ fn bgl_entry(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLayout
             min_binding_size: None,
         },
         count: None,
+    }
+}
+
+/// Returns a 4-byte-aligned little-endian view of `bytes`, borrowing with zero allocation
+/// when `bytes.len()` is already a multiple of 4 (true for all standard frame sizes).
+fn pack_bytes_padded_u32_le(bytes: &[u8]) -> Cow<'_, [u8]> {
+    if bytes.len().is_multiple_of(4) {
+        Cow::Borrowed(bytes)
+    } else {
+        let padded_len = bytes.len().div_ceil(4) * 4;
+        let mut out = vec![0u8; padded_len];
+        out[..bytes.len()].copy_from_slice(bytes);
+        Cow::Owned(out)
     }
 }
 
@@ -744,8 +757,8 @@ impl WgpuContext {
             0,
         ];
         let params_bytes = u32_slice_to_le_bytes(&params);
-        let cur_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(cur_y));
-        let ref_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(ref_y));
+        let cur_bytes = pack_bytes_padded_u32_le(cur_y);
+        let ref_bytes = pack_bytes_padded_u32_le(ref_y);
 
         let need_alloc = !matches!(
             &self.me_scratch,
@@ -1015,7 +1028,7 @@ impl WgpuContext {
             0,
         ];
         let params_bytes = u32_slice_to_le_bytes(&params);
-        let plane_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(plane));
+        let plane_bytes = pack_bytes_padded_u32_le(plane);
 
         let need_alloc = !matches!(
             &self.lf_scratch,
@@ -1167,8 +1180,8 @@ impl WgpuContext {
         ];
         let me_params_bytes = u32_slice_to_le_bytes(&me_params);
         let tx_params_bytes = u32_slice_to_le_bytes(&tx_params);
-        let cur_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(cur_y));
-        let ref_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(ref_y));
+        let cur_bytes = pack_bytes_padded_u32_le(cur_y);
+        let ref_bytes = pack_bytes_padded_u32_le(ref_y);
 
         let need_alloc = !matches!(
             &self.fused_scratch,
@@ -1538,7 +1551,7 @@ impl WgpuContext {
         const MAX_SPARSE: u32 = 1_048_576; // 8 MiB sparse readback cap
         validate_me_inputs(ref_y, ref_y, width, height, stride)?;
         self.ensure_sparse_scratch(width, height, stride, MAX_SPARSE);
-        let ref_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(ref_y));
+        let ref_bytes = pack_bytes_padded_u32_le(ref_y);
         let s = self.sparse_scratch.as_mut().expect("sparse_scratch init");
         s.flip = false; // next call writes cur into slot_a, reads ref from slot_b
         self.queue.write_buffer(&s.slot_b, 0, &ref_bytes);
@@ -1593,7 +1606,7 @@ impl WgpuContext {
             0,
             0,
         ];
-        let cur_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(cur_y));
+        let cur_bytes = pack_bytes_padded_u32_le(cur_y);
 
         let s = self.sparse_scratch.as_ref().expect("sparse_scratch init");
         let cur_buf = if !s.flip { &s.slot_a } else { &s.slot_b };
@@ -2078,7 +2091,7 @@ impl WgpuContext {
         const MAX_SPARSE: u32 = 1_048_576;
         validate_me_inputs(ref_y, ref_y, width, height, stride)?;
         self.ensure_full_scratch(width, height, stride, MAX_SPARSE);
-        let ref_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(ref_y));
+        let ref_bytes = pack_bytes_padded_u32_le(ref_y);
         let s = self.full_scratch.as_mut().expect("full_scratch init");
         s.flip = false; // ref in slot_b, recon written to slot_c
         self.queue.write_buffer(&s.slot_b, 0, &ref_bytes);
@@ -2171,7 +2184,7 @@ impl WgpuContext {
             0,
         ];
         let subpel_params: [u32; 8] = [width, height, stride, blocks_x, blocks_y, 0, 0, 0];
-        let cur_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(cur_y));
+        let cur_bytes = pack_bytes_padded_u32_le(cur_y);
 
         let s = self.full_scratch.as_ref().expect("full_scratch init");
         let me_bg = if !s.flip { &s.me_bg_ab } else { &s.me_bg_ba };
@@ -2358,9 +2371,9 @@ impl WgpuContext {
             u32::from(subpel_mode),
         ];
         let cur_bytes = if run_me {
-            u32_slice_to_le_bytes(&pack_bytes_u32(cur_y))
+            pack_bytes_padded_u32_le(cur_y)
         } else {
-            Vec::new()
+            Cow::Borrowed(&[][..])
         };
 
         let s = self.full_scratch.as_ref().expect("full_scratch init");
@@ -2497,7 +2510,7 @@ impl WgpuContext {
             u32::from(hev_thr),
         ];
         let params_bytes = u32_slice_to_le_bytes(&params);
-        let plane_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(plane));
+        let plane_bytes = pack_bytes_padded_u32_le(plane);
 
         let need_alloc = !matches!(
             &self.lf_apply_scratch,
@@ -2629,7 +2642,7 @@ impl WgpuContext {
             u32::from(hev_thr),
         ];
         let params_bytes = u32_slice_to_le_bytes(&params);
-        let plane_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(plane));
+        let plane_bytes = pack_bytes_padded_u32_le(plane);
 
         let need_alloc = !matches!(
             &self.lf_2d_scratch,
@@ -2928,8 +2941,8 @@ impl WgpuContext {
         const MAX_CHROMA_SPARSE: u32 = 262_144; // 2 MiB shared cap for U+V
         validate_chroma_inputs(ref_u, ref_v, uv_w, uv_h, uv_stride, luma_blocks_x)?;
         self.ensure_chroma_sparse_scratch(uv_w, uv_h, uv_stride, luma_blocks_x, MAX_CHROMA_SPARSE)?;
-        let u_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(ref_u));
-        let v_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(ref_v));
+        let u_bytes = pack_bytes_padded_u32_le(ref_u);
+        let v_bytes = pack_bytes_padded_u32_le(ref_v);
         let s = self
             .chroma_sparse_scratch
             .as_mut()
@@ -3000,8 +3013,8 @@ impl WgpuContext {
             PLANE_V_FLAG,
         ];
 
-        let u_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(cur_u));
-        let v_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(cur_v));
+        let u_bytes = pack_bytes_padded_u32_le(cur_u);
+        let v_bytes = pack_bytes_padded_u32_le(cur_v);
         let zero_count = 0u32.to_le_bytes();
         let sparse_bytes_len = (MAX_CHROMA_SPARSE as u64) * 8;
 
@@ -3314,8 +3327,8 @@ impl WgpuContext {
         const MAX_CHROMA_SPARSE: u32 = 262_144;
         validate_chroma_inputs(ref_u, ref_v, uv_w, uv_h, uv_stride, luma_blocks_x)?;
         self.ensure_chroma_full_scratch(uv_w, uv_h, uv_stride, luma_blocks_x, MAX_CHROMA_SPARSE)?;
-        let u_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(ref_u));
-        let v_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(ref_v));
+        let u_bytes = pack_bytes_padded_u32_le(ref_u);
+        let v_bytes = pack_bytes_padded_u32_le(ref_v);
         let s = self
             .chroma_full_scratch
             .as_mut()
@@ -3467,8 +3480,8 @@ impl WgpuContext {
             PLANE_V_FLAG | mode_flag,
         ];
 
-        let u_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(cur_u));
-        let v_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(cur_v));
+        let u_bytes = pack_bytes_padded_u32_le(cur_u);
+        let v_bytes = pack_bytes_padded_u32_le(cur_v);
         let zero_count = 0u32.to_le_bytes();
         let sparse_bytes_len = (MAX_CHROMA_SPARSE as u64) * 8;
 
@@ -3692,16 +3705,10 @@ impl WgpuContext {
         let s = self.subpel_scratch.as_ref().expect("subpel_scratch init");
         self.queue
             .write_buffer(&s.params_buf, 0, &u32_slice_to_le_bytes(&params));
-        self.queue.write_buffer(
-            &s.cur_buf,
-            0,
-            &u32_slice_to_le_bytes(&pack_bytes_u32(cur_y)),
-        );
-        self.queue.write_buffer(
-            &s.ref_buf,
-            0,
-            &u32_slice_to_le_bytes(&pack_bytes_u32(ref_y)),
-        );
+        self.queue
+            .write_buffer(&s.cur_buf, 0, &pack_bytes_padded_u32_le(cur_y));
+        self.queue
+            .write_buffer(&s.ref_buf, 0, &pack_bytes_padded_u32_le(ref_y));
         self.queue
             .write_buffer(&s.int_mv_buf, 0, &u32_slice_to_le_bytes(&int_mv_words));
 
