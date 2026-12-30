@@ -296,6 +296,35 @@ fn u32_slice_to_le_bytes(words: &[u32]) -> Vec<u8> {
     bytes
 }
 
+fn validate_chroma_inputs(
+    u: &[u8],
+    v: &[u8],
+    uv_w: u32,
+    uv_h: u32,
+    uv_stride: u32,
+    luma_blocks_x: u32,
+) -> Result<(), GpuBackendError> {
+    if uv_w == 0 || uv_h == 0 || luma_blocks_x == 0 {
+        return Err(GpuBackendError::InvalidDimensions(format!(
+            "chroma dims must be non-zero: uv={uv_w}x{uv_h} luma_blocks_x={luma_blocks_x}"
+        )));
+    }
+    if uv_stride < uv_w || !uv_stride.is_multiple_of(4) {
+        return Err(GpuBackendError::InvalidDimensions(format!(
+            "chroma stride ({uv_stride}) must be >= uv_w ({uv_w}) and a multiple of 4"
+        )));
+    }
+    let needed = (uv_stride as usize)
+        .checked_mul(uv_h as usize)
+        .ok_or_else(|| GpuBackendError::InvalidDimensions("chroma plane size overflow".into()))?;
+    if u.len() < needed || v.len() < needed {
+        return Err(GpuBackendError::InvalidDimensions(format!(
+            "chroma plane buffers too small: need {needed} bytes each"
+        )));
+    }
+    Ok(())
+}
+
 fn i32_slice_to_le_bytes(words: &[i32]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(words.len() * 4);
     for &w in words {
@@ -2232,6 +2261,15 @@ impl WgpuContext {
         cfg: MeConfig,
         q_idx: u8,
     ) -> Result<SparseVramFrame, GpuBackendError> {
+        let need = ((width / 8) as usize)
+            .checked_mul((height / 8) as usize)
+            .ok_or_else(|| GpuBackendError::InvalidDimensions("luma block grid overflow".into()))?;
+        if leaf_origins.len() < need {
+            return Err(GpuBackendError::InvalidDimensions(format!(
+                "leaf_origins too small: got {}, need {need}",
+                leaf_origins.len()
+            )));
+        }
         let s = self.full_scratch.as_ref().ok_or_else(|| {
             GpuBackendError::DeviceError("call run_full_vram_me_only first".into())
         })?;
@@ -2251,6 +2289,15 @@ impl WgpuContext {
         cfg: MeConfig,
         q_idx: u8,
     ) -> Result<SparseVramFrame, GpuBackendError> {
+        let need = ((width / 8) as usize)
+            .checked_mul((height / 8) as usize)
+            .ok_or_else(|| GpuBackendError::InvalidDimensions("luma block grid overflow".into()))?;
+        if leaf_origins.len() < need {
+            return Err(GpuBackendError::InvalidDimensions(format!(
+                "leaf_origins too small: got {}, need {need}",
+                leaf_origins.len()
+            )));
+        }
         let s = self.full_scratch.as_ref().ok_or_else(|| {
             GpuBackendError::DeviceError("call run_full_vram_me_and_subpel first".into())
         })?;
@@ -2881,6 +2928,7 @@ impl WgpuContext {
         luma_blocks_x: u32,
     ) -> Result<(), GpuBackendError> {
         const MAX_CHROMA_SPARSE: u32 = 262_144; // 2 MiB shared cap for U+V
+        validate_chroma_inputs(ref_u, ref_v, uv_w, uv_h, uv_stride, luma_blocks_x)?;
         self.ensure_chroma_sparse_scratch(uv_w, uv_h, uv_stride, luma_blocks_x, MAX_CHROMA_SPARSE)?;
         let u_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(ref_u));
         let v_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(ref_v));
@@ -2914,16 +2962,7 @@ impl WgpuContext {
                 "q_idx must be in 1..=255 for lossy GPU chroma path".to_owned(),
             ));
         }
-        let needed = (uv_stride as usize)
-            .checked_mul(uv_h as usize)
-            .ok_or_else(|| {
-                GpuBackendError::InvalidDimensions("chroma plane size overflow".to_owned())
-            })?;
-        if cur_u.len() < needed || cur_v.len() < needed {
-            return Err(GpuBackendError::InvalidDimensions(format!(
-                "chroma input buffers too small: need {needed} bytes each"
-            )));
-        }
+        validate_chroma_inputs(cur_u, cur_v, uv_w, uv_h, uv_stride, luma_blocks_x)?;
         self.ensure_chroma_sparse_scratch(uv_w, uv_h, uv_stride, luma_blocks_x, MAX_CHROMA_SPARSE)?;
 
         let uv_blocks_x = uv_w / 8;
@@ -3275,6 +3314,7 @@ impl WgpuContext {
         luma_blocks_x: u32,
     ) -> Result<(), GpuBackendError> {
         const MAX_CHROMA_SPARSE: u32 = 262_144;
+        validate_chroma_inputs(ref_u, ref_v, uv_w, uv_h, uv_stride, luma_blocks_x)?;
         self.ensure_chroma_full_scratch(uv_w, uv_h, uv_stride, luma_blocks_x, MAX_CHROMA_SPARSE)?;
         let u_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(ref_u));
         let v_bytes = u32_slice_to_le_bytes(&pack_bytes_u32(ref_v));
@@ -3387,16 +3427,7 @@ impl WgpuContext {
                 "q_idx must be in 1..=255 for lossy GPU chroma path".to_owned(),
             ));
         }
-        let needed = (uv_stride as usize)
-            .checked_mul(uv_h as usize)
-            .ok_or_else(|| {
-                GpuBackendError::InvalidDimensions("chroma plane size overflow".to_owned())
-            })?;
-        if cur_u.len() < needed || cur_v.len() < needed {
-            return Err(GpuBackendError::InvalidDimensions(format!(
-                "chroma input buffers too small: need {needed} bytes each"
-            )));
-        }
+        validate_chroma_inputs(cur_u, cur_v, uv_w, uv_h, uv_stride, luma_blocks_x)?;
         let mode_flag = (if use_leaf_origins { USE_LEAF_FLAG } else { 0 })
             | (if use_subpel { USE_SUBPEL_FLAG } else { 0 });
         self.ensure_chroma_full_scratch(uv_w, uv_h, uv_stride, luma_blocks_x, MAX_CHROMA_SPARSE)?;

@@ -426,12 +426,12 @@ pub fn validate_me_inputs(
     height: u32,
     stride: u32,
 ) -> Result<(), GpuBackendError> {
-    if width == 0 || height == 0 || width % 8 != 0 || height % 8 != 0 {
+    if width == 0 || height == 0 || !width.is_multiple_of(8) || !height.is_multiple_of(8) {
         return Err(GpuBackendError::InvalidDimensions(format!(
             "width ({width}) and height ({height}) must be non-zero multiples of 8"
         )));
     }
-    if stride < width || stride % 4 != 0 {
+    if stride < width || !stride.is_multiple_of(4) {
         return Err(GpuBackendError::InvalidDimensions(format!(
             "stride ({stride}) must be >= width ({width}) and a multiple of 4"
         )));

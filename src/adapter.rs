@@ -68,7 +68,7 @@ pub fn compute_adaptive_splits_from_mvs(
     height: u32,
     mvs: &[MvCandidate],
 ) -> Result<(Vec<bool>, Vec<u32>), GpuBackendError> {
-    if width == 0 || height == 0 || width % 8 != 0 || height % 8 != 0 {
+    if width == 0 || height == 0 || !width.is_multiple_of(8) || !height.is_multiple_of(8) {
         return Err(GpuBackendError::InvalidDimensions(format!(
             "width ({width}) and height ({height}) must be non-zero multiples of 8"
         )));
@@ -359,7 +359,7 @@ fn sparse_gpu_to_frame_analysis_inner(
     subpel_mv: bool,
     scratch: &mut AdapterScratch,
 ) -> Result<FrameAnalysis, GpuBackendError> {
-    if width == 0 || height == 0 || width % 8 != 0 || height % 8 != 0 {
+    if width == 0 || height == 0 || !width.is_multiple_of(8) || !height.is_multiple_of(8) {
         return Err(GpuBackendError::InvalidDimensions(format!(
             "width ({width}) and height ({height}) must be non-zero multiples of 8"
         )));
@@ -484,7 +484,7 @@ fn sparse_gpu_to_frame_analysis_inner(
                 &mut scratch.leaf_u,
                 &mut scratch.leaf_v,
                 &mut analysis,
-            );
+            )?;
         }
     }
 
@@ -569,9 +569,9 @@ fn walk_partition(
     leaf_u: &mut Vec<[i32; 64]>,
     leaf_v: &mut Vec<[i32; 64]>,
     out: &mut FrameAnalysis,
-) {
+) -> Result<(), GpuBackendError> {
     if mi_row >= mi_rows || mi_col >= mi_cols {
-        return;
+        return Ok(());
     }
 
     let half = bs_mi >> 1;
@@ -589,7 +589,10 @@ fn walk_partition(
     } else if let Some(sp) = adaptive_splits {
         if bs_mi >= 4 {
             let Some(&s) = sp.get(*split_idx) else {
-                panic!("adaptive_splits truncated at index {}", *split_idx);
+                return Err(GpuBackendError::InvalidDimensions(format!(
+                    "adaptive_splits truncated at index {}",
+                    *split_idx
+                )));
             };
             *split_idx += 1;
             s
@@ -620,7 +623,7 @@ fn walk_partition(
             leaf_u,
             leaf_v,
             out,
-        );
+        )?;
         walk_partition(
             mi_row,
             mi_col + half,
@@ -641,7 +644,7 @@ fn walk_partition(
             leaf_u,
             leaf_v,
             out,
-        );
+        )?;
         walk_partition(
             mi_row + half,
             mi_col,
@@ -662,7 +665,7 @@ fn walk_partition(
             leaf_u,
             leaf_v,
             out,
-        );
+        )?;
         walk_partition(
             mi_row + half,
             mi_col + half,
@@ -683,8 +686,8 @@ fn walk_partition(
             leaf_u,
             leaf_v,
             out,
-        );
-        return;
+        )?;
+        return Ok(());
     }
 
     // Leaf block covering `y_w8 x y_h8` 8x8 luma blocks.
@@ -695,12 +698,35 @@ fn walk_partition(
         (0, 0)
     } else {
         let mv = if let Some(origins) = leaf_origins {
-            let origin = origins[mi_row * mi_cols + mi_col];
+            let idx = mi_row * mi_cols + mi_col;
+            let &origin = origins.get(idx).ok_or_else(|| {
+                GpuBackendError::InvalidDimensions(format!(
+                    "leaf_origins truncated at index {idx} (len={})",
+                    origins.len()
+                ))
+            })?;
             let lbx = (origin & 0xFFFF) as usize;
             let lby = (origin >> 16) as usize;
-            mvs[lby * mi_cols + lbx]
+            let mv_idx = lby
+                .checked_mul(mi_cols)
+                .and_then(|r| r.checked_add(lbx))
+                .ok_or_else(|| {
+                    GpuBackendError::InvalidDimensions("leaf origin MV overflow".into())
+                })?;
+            *mvs.get(mv_idx).ok_or_else(|| {
+                GpuBackendError::InvalidDimensions(format!(
+                    "leaf origin MV out of bounds: ({lbx},{lby}) idx={mv_idx} len={}",
+                    mvs.len()
+                ))
+            })?
         } else {
-            mvs[mi_row * mi_cols + mi_col]
+            let idx = mi_row * mi_cols + mi_col;
+            *mvs.get(idx).ok_or_else(|| {
+                GpuBackendError::InvalidDimensions(format!(
+                    "mvs truncated at index {idx} (len={})",
+                    mvs.len()
+                ))
+            })?
         };
         // vp9rs-core TileEncoder expects Q4 (1/16-pel) units in mv_y_q8/mv_x_q8.
         let scale = if subpel_mv { 2 } else { 16 };
@@ -782,6 +808,7 @@ fn walk_partition(
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
