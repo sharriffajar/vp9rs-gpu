@@ -76,7 +76,7 @@ fn get_tap(phase_q4: i32, t: i32) -> i32 {
     }
 }
 
-fn sad_subpel_8x8(x0: i32, y0: i32, my8: i32, mx8: i32) -> u32 {
+fn sad_subpel_8x8(x0: i32, y0: i32, my8: i32, mx8: i32, limit: u32) -> u32 {
     let my_q4 = my8 * 2;
     let mx_q4 = mx8 * 2;
     // Signed arithmetic right shift in WGSL floors toward -infinity for two's complement.
@@ -92,6 +92,30 @@ fn sad_subpel_8x8(x0: i32, y0: i32, my8: i32, mx8: i32) -> u32 {
                 let cv = load_u8_clamped(0u, x0 + c, y0 + r);
                 let rv = load_u8_clamped(1u, x0 + ix_base + c, y0 + iy_base + r);
                 sad = sad + u32(abs(cv - rv));
+            }
+            if (sad >= limit) {
+                return sad;
+            }
+        }
+        return sad;
+    }
+
+    // Pure horizontal subpel fast path: skip unused vertical filter rows and tmp buffer.
+    if (py == 0) {
+        for (var r: i32 = 0; r < 8; r = r + 1) {
+            let ry = y0 + iy_base + r;
+            for (var c: i32 = 0; c < 8; c = c + 1) {
+                let rx = x0 + ix_base + c;
+                var sum: i32 = 0;
+                for (var t: i32 = 0; t < 8; t = t + 1) {
+                    sum = sum + load_u8_clamped(1u, rx + t - 3, ry) * get_tap(px, t);
+                }
+                let pv = clamp((sum + 64) >> 7u, 0, 255);
+                let cv = load_u8_clamped(0u, x0 + c, y0 + r);
+                sad = sad + u32(abs(cv - pv));
+            }
+            if (sad >= limit) {
+                return sad;
             }
         }
         return sad;
@@ -116,21 +140,19 @@ fn sad_subpel_8x8(x0: i32, y0: i32, my8: i32, mx8: i32) -> u32 {
         }
     }
 
-    // Vertical pass + SAD against cur_y.
+    // Vertical pass + SAD against cur_y with per-row early exit.
     for (var r: i32 = 0; r < 8; r = r + 1) {
         for (var c: i32 = 0; c < 8; c = c + 1) {
-            var pv: i32 = 0;
-            if (py == 0) {
-                pv = tmp[(r + 3) * 8 + c];
-            } else {
-                var sum: i32 = 0;
-                for (var t: i32 = 0; t < 8; t = t + 1) {
-                    sum = sum + tmp[(r + t) * 8 + c] * get_tap(py, t);
-                }
-                pv = clamp((sum + 64) >> 7u, 0, 255);
+            var sum: i32 = 0;
+            for (var t: i32 = 0; t < 8; t = t + 1) {
+                sum = sum + tmp[(r + t) * 8 + c] * get_tap(py, t);
             }
+            let pv = clamp((sum + 64) >> 7u, 0, 255);
             let cv = load_u8_clamped(0u, x0 + c, y0 + r);
             sad = sad + u32(abs(cv - pv));
+        }
+        if (sad >= limit) {
+            return sad;
         }
     }
     return sad;
@@ -155,7 +177,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var best_my8 = int_dy * 8;
     var best_mx8 = int_dx * 8;
-    var best_sad = sad_subpel_8x8(x0, y0, best_my8, best_mx8);
+    var best_sad = sad_subpel_8x8(x0, y0, best_my8, best_mx8, 0xFFFFFFFFu);
 
     // Half-pel ring (step of 4 in 1/8-pel units).
     let half_dy = array<i32, 8>(-4, 4, 0, 0, -4, -4, 4, 4);
@@ -166,7 +188,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         for (var i: u32 = 0u; i < 8u; i = i + 1u) {
             let cy = base_my8 + half_dy[i];
             let cx = base_mx8 + half_dx[i];
-            let s = sad_subpel_8x8(x0, y0, cy, cx);
+            let s = sad_subpel_8x8(x0, y0, cy, cx, best_sad);
             if (s < best_sad) {
                 best_sad = s;
                 best_my8 = cy;
@@ -184,7 +206,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         for (var i: u32 = 0u; i < 8u; i = i + 1u) {
             let cy = base_my8 + q_dy[i];
             let cx = base_mx8 + q_dx[i];
-            let s = sad_subpel_8x8(x0, y0, cy, cx);
+            let s = sad_subpel_8x8(x0, y0, cy, cx, best_sad);
             if (s < best_sad) {
                 best_sad = s;
                 best_my8 = cy;

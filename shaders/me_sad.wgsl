@@ -31,13 +31,16 @@ fn load_px(buf_sel: u32, x: u32, y: u32) -> u32 {
     return (word >> shift) & 0xFFu;
 }
 
-fn sad_8x8(x0: u32, y0: u32, rx0: u32, ry0: u32) -> u32 {
+fn sad_8x8_limit(x0: u32, y0: u32, rx0: u32, ry0: u32, limit: u32) -> u32 {
     var sad: u32 = 0u;
     for (var r: u32 = 0u; r < 8u; r = r + 1u) {
         for (var c: u32 = 0u; c < 8u; c = c + 1u) {
             let a = i32(load_px(0u, x0 + c, y0 + r));
             let b = i32(load_px(1u, rx0 + c, ry0 + r));
             sad = sad + u32(abs(a - b));
+        }
+        if (sad >= limit) {
+            return sad;
         }
     }
     return sad;
@@ -67,7 +70,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Clamp and round down to even so stride-2 search always visits dy=0 / dx=0.
     let r = (clamp(params.search_range, 0, 128) / 2) * 2;
 
-    var best_sad = sad_8x8(x0, y0, x0, y0);
+    var best_sad = sad_8x8_limit(x0, y0, x0, y0, 0xFFFFFFFFu);
     var best_dy: i32 = 0;
     var best_dx: i32 = 0;
 
@@ -85,7 +88,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (rx < 0 || rx > max_x) {
                     continue;
                 }
-                let s = sad_8x8(x0, y0, u32(rx), u32(ry));
+                let s = sad_8x8_limit(x0, y0, u32(rx), u32(ry), best_sad);
                 if (s < best_sad) {
                     best_sad = s;
                     best_dy = dy;
