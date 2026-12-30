@@ -164,13 +164,31 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let stride_words = params.uv_stride >> 2u;
     let x0_word = x0 >> 2u;
 
-    // Preserve any bottom overhang rows (e.g. rows 536..540 for 960x540 chroma)
-    // so the next ping-pong frame never reads uninitialized zeros from recon_plane.
-    if (by + 1u == params.uv_blocks_y) {
+    // Preserve bottom, right, and bottom-right overhang words so the next
+    // ping-pong subpel frame never reads uninitialized/stale pixels.
+    let right_overhang = (bx + 1u == params.uv_blocks_x) && (x0 + 8u < params.uv_width);
+    let bottom_overhang = (by + 1u == params.uv_blocks_y) && (y0 + 8u < params.uv_height);
+    let extra_words = (params.uv_width - (x0 + 8u) + 3u) >> 2u;
+    if (bottom_overhang) {
         for (var ry: u32 = y0 + 8u; ry < params.uv_height; ry = ry + 1u) {
             let rw = ry * stride_words + x0_word;
             recon_plane[rw] = cur_plane[rw];
             recon_plane[rw + 1u] = cur_plane[rw + 1u];
+            if (right_overhang) {
+                for (var ew: u32 = 0u; ew < extra_words; ew = ew + 1u) {
+                    let cw = rw + 2u + ew;
+                    recon_plane[cw] = cur_plane[cw];
+                }
+            }
+        }
+    }
+    if (right_overhang) {
+        for (var ry: u32 = y0; ry < y0 + 8u; ry = ry + 1u) {
+            let rw = ry * stride_words + x0_word;
+            for (var ew: u32 = 0u; ew < extra_words; ew = ew + 1u) {
+                let cw = rw + 2u + ew;
+                recon_plane[cw] = cur_plane[cw];
+            }
         }
     }
 

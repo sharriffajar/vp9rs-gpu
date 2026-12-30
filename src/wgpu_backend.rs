@@ -317,9 +317,16 @@ fn validate_chroma_inputs(
     uv_stride: u32,
     luma_blocks_x: u32,
 ) -> Result<(), GpuBackendError> {
-    if uv_w == 0 || uv_h == 0 || luma_blocks_x == 0 {
+    if uv_w < 8 || uv_h < 8 || luma_blocks_x == 0 {
         return Err(GpuBackendError::InvalidDimensions(format!(
-            "chroma dims must be non-zero: uv={uv_w}x{uv_h} luma_blocks_x={luma_blocks_x}"
+            "chroma dims must be >= 8 and luma_blocks_x > 0: uv={uv_w}x{uv_h} luma_blocks_x={luma_blocks_x}"
+        )));
+    }
+    let uv_blocks_x = uv_w / 8;
+    if uv_blocks_x * 2 > luma_blocks_x {
+        return Err(GpuBackendError::InvalidDimensions(format!(
+            "chroma blocks_x*2 ({}) exceeds luma_blocks_x ({luma_blocks_x})",
+            uv_blocks_x * 2
         )));
     }
     if uv_stride < uv_w || !uv_stride.is_multiple_of(4) {
@@ -1582,6 +1589,11 @@ impl WgpuContext {
     ) -> Result<SparseVramFrame, GpuBackendError> {
         const MAX_SPARSE: u32 = 1_048_576; // 8 MiB sparse readback cap
         validate_me_inputs(cur_y, cur_y, width, height, stride)?;
+        if q_idx == 0 {
+            return Err(GpuBackendError::InvalidDimensions(
+                "q_idx must be in 1..=255 for lossy GPU encoding".to_owned(),
+            ));
+        }
         self.ensure_sparse_scratch(width, height, stride, MAX_SPARSE);
 
         let blocks_x = width / 8;
@@ -2287,6 +2299,11 @@ impl WgpuContext {
         let need = ((width / 8) as usize)
             .checked_mul((height / 8) as usize)
             .ok_or_else(|| GpuBackendError::InvalidDimensions("luma block grid overflow".into()))?;
+        if q_idx == 0 {
+            return Err(GpuBackendError::InvalidDimensions(
+                "q_idx must be in 1..=255 for lossy GPU encoding".to_owned(),
+            ));
+        }
         if leaf_origins.len() < need {
             return Err(GpuBackendError::InvalidDimensions(format!(
                 "leaf_origins too small: got {}, need {need}",
@@ -2296,8 +2313,17 @@ impl WgpuContext {
         let s = self.full_scratch.as_ref().ok_or_else(|| {
             GpuBackendError::DeviceError("call run_full_vram_me_only first".into())
         })?;
-        self.queue
-            .write_buffer(&s.leaf_origins_buf, 0, &u32_slice_to_le_bytes(leaf_origins));
+        if s.width != width || s.height != height || s.stride != stride {
+            return Err(GpuBackendError::InvalidDimensions(format!(
+                "full_scratch dim mismatch: scratch={}x{}@{}, requested={width}x{height}@{stride}",
+                s.width, s.height, s.stride
+            )));
+        }
+        self.queue.write_buffer(
+            &s.leaf_origins_buf,
+            0,
+            &u32_slice_to_le_bytes(&leaf_origins[..need]),
+        );
         self.run_full_vram_pipeline_inner(&[], width, height, stride, cfg, q_idx, 2, false, false)
     }
 
@@ -2315,6 +2341,11 @@ impl WgpuContext {
         let need = ((width / 8) as usize)
             .checked_mul((height / 8) as usize)
             .ok_or_else(|| GpuBackendError::InvalidDimensions("luma block grid overflow".into()))?;
+        if q_idx == 0 {
+            return Err(GpuBackendError::InvalidDimensions(
+                "q_idx must be in 1..=255 for lossy GPU encoding".to_owned(),
+            ));
+        }
         if leaf_origins.len() < need {
             return Err(GpuBackendError::InvalidDimensions(format!(
                 "leaf_origins too small: got {}, need {need}",
@@ -2324,8 +2355,17 @@ impl WgpuContext {
         let s = self.full_scratch.as_ref().ok_or_else(|| {
             GpuBackendError::DeviceError("call run_full_vram_me_and_subpel first".into())
         })?;
-        self.queue
-            .write_buffer(&s.leaf_origins_buf, 0, &u32_slice_to_le_bytes(leaf_origins));
+        if s.width != width || s.height != height || s.stride != stride {
+            return Err(GpuBackendError::InvalidDimensions(format!(
+                "full_scratch dim mismatch: scratch={}x{}@{}, requested={width}x{height}@{stride}",
+                s.width, s.height, s.stride
+            )));
+        }
+        self.queue.write_buffer(
+            &s.leaf_origins_buf,
+            0,
+            &u32_slice_to_le_bytes(&leaf_origins[..need]),
+        );
         self.run_full_vram_pipeline_inner(&[], width, height, stride, cfg, q_idx, 2, false, true)
     }
 
