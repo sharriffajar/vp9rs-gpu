@@ -88,12 +88,10 @@ Verified on `AMD Ryzen 3 7320U` (4c/8t, `7.28 GB` RAM, `AMD Radeon(TM) Graphics`
 - Encoded VP9 packets are still accumulated in `Vec<WebmFrame>` before final `mux_webm_vp9_into` output (direct per-cluster streaming write is planned for multi-hour videos).
 - CPU entropy coding is currently single-threaded and not yet pipelined in parallel with GPU compute passes.
 
-## Commercial / Release Plan
+## Release Plan
 
-1. Develop and validate **privately** across all target workloads (headless automation, `rustren`, `cef-rs`, WebGPU/cloud rendering) until performance, quality, and API stability are maxed out.
-2. Only after maturity, launch **open-core**:
-   - Keep `vp9rs-core` open-source (`MIT OR Apache-2.0`) and royalty-free to drive ecosystem trust and adoption.
-   - Distribute `vp9rs-gpu` under **`AGPL-3.0-only OR LicenseRef-Commercial`**.
+1. Develop and validate publicly across target workloads (headless automation, `rustren`, `cef-rs`, WebGPU/cloud rendering) under `AGPL-3.0-only OR LicenseRef-Commercial`.
+2. Keep `vp9rs-core` open-source (`MIT OR Apache-2.0`) and royalty-free to drive ecosystem trust and adoption.
 
 ## License
 
