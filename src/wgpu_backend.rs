@@ -64,6 +64,8 @@ struct FullVramScratch {
     subpel_bg_ba: wgpu::BindGroup,
     full_bg_ab: wgpu::BindGroup,
     full_bg_ba: wgpu::BindGroup,
+    /// Cached MVs from Phase A (`run_full_vram_me_*`) to skip redundant readback in Phase B.
+    last_mvs: Vec<MvCandidate>,
 }
 
 struct Lf2dScratch {
@@ -2131,6 +2133,7 @@ impl WgpuContext {
             subpel_bg_ba,
             full_bg_ab,
             full_bg_ba,
+            last_mvs: Vec::new(),
         });
     }
 
@@ -2279,9 +2282,12 @@ impl WgpuContext {
             }
         }
         if with_subpel {
+            // Issue both copies directly from _subpel_mv_buf to avoid a RAW barrier.
             encoder.copy_buffer_to_buffer(&s._subpel_mv_buf, 0, &s.mv_buf, 0, mv_bytes_len);
+            encoder.copy_buffer_to_buffer(&s._subpel_mv_buf, 0, &s.mv_staging, 0, mv_bytes_len);
+        } else {
+            encoder.copy_buffer_to_buffer(&s.mv_buf, 0, &s.mv_staging, 0, mv_bytes_len);
         }
-        encoder.copy_buffer_to_buffer(&s.mv_buf, 0, &s.mv_staging, 0, mv_bytes_len);
         self.queue.submit(Some(encoder.finish()));
 
         let mv_slice = s.mv_staging.slice(..);
@@ -2296,24 +2302,16 @@ impl WgpuContext {
 
         let mv_data = mv_slice.get_mapped_range();
         let mut mvs = Vec::with_capacity(total_blocks as usize);
-        for i in 0..total_blocks as usize {
-            let off = i * 8;
-            let packed = u32::from_le_bytes([
-                mv_data[off],
-                mv_data[off + 1],
-                mv_data[off + 2],
-                mv_data[off + 3],
-            ]);
-            let sad = u32::from_le_bytes([
-                mv_data[off + 4],
-                mv_data[off + 5],
-                mv_data[off + 6],
-                mv_data[off + 7],
-            ]);
+        for chunk in mv_data.as_chunks::<8>().0 {
+            let packed = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let sad = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
             mvs.push(MvCandidate::from_gpu_words(packed, sad));
         }
         drop(mv_data);
         s.mv_staging.unmap();
+        if let Some(s) = &mut self.full_scratch {
+            s.last_mvs.clone_from(&mvs);
+        }
         Ok(mvs)
     }
 
@@ -2500,37 +2498,49 @@ impl WgpuContext {
             pass.set_bind_group(0, full_bg, &[]);
             pass.dispatch_workgroups(groups, 1, 1);
         }
-        encoder.copy_buffer_to_buffer(&s.mv_buf, 0, &s.mv_staging, 0, mv_bytes_len);
+        let reuse_cached_mvs = !run_me && s.last_mvs.len() == total_blocks as usize;
+        if !reuse_cached_mvs {
+            encoder.copy_buffer_to_buffer(&s.mv_buf, 0, &s.mv_staging, 0, mv_bytes_len);
+        }
         encoder.copy_buffer_to_buffer(&s.count_buf, 0, &s.count_staging, 0, 4);
         self.queue.submit(Some(encoder.finish()));
 
-        let mv_slice = s.mv_staging.slice(..);
         let cnt_slice = s.count_staging.slice(..);
-        let (tx1, rx1) = std::sync::mpsc::channel();
         let (tx2, rx2) = std::sync::mpsc::channel();
-        mv_slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx1.send(res);
-        });
         cnt_slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx2.send(res);
         });
-        self.device.poll(wgpu::Maintain::Wait);
-        rx1.recv()
-            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
-            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
-        rx2.recv()
-            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
-            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
+        let mvs = if reuse_cached_mvs {
+            self.device.poll(wgpu::Maintain::Wait);
+            rx2.recv()
+                .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
+                .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
+            s.last_mvs.clone()
+        } else {
+            let mv_slice = s.mv_staging.slice(..);
+            let (tx1, rx1) = std::sync::mpsc::channel();
+            mv_slice.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx1.send(res);
+            });
+            self.device.poll(wgpu::Maintain::Wait);
+            rx1.recv()
+                .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
+                .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
+            rx2.recv()
+                .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
+                .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
 
-        let mv_data = mv_slice.get_mapped_range();
-        let mut mvs = Vec::with_capacity(total_blocks as usize);
-        for chunk in mv_data.as_chunks::<8>().0 {
-            let packed_mv = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            let sad = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-            mvs.push(MvCandidate::from_gpu_words(packed_mv, sad));
-        }
-        drop(mv_data);
-        s.mv_staging.unmap();
+            let mv_data = mv_slice.get_mapped_range();
+            let mut decoded = Vec::with_capacity(total_blocks as usize);
+            for chunk in mv_data.as_chunks::<8>().0 {
+                let packed_mv = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                let sad = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                decoded.push(MvCandidate::from_gpu_words(packed_mv, sad));
+            }
+            drop(mv_data);
+            s.mv_staging.unmap();
+            decoded
+        };
 
         let cnt_data = cnt_slice.get_mapped_range();
         let total_nz = u32::from_le_bytes([cnt_data[0], cnt_data[1], cnt_data[2], cnt_data[3]]);
