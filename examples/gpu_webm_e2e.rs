@@ -10,6 +10,7 @@
 use std::env;
 use std::fs::{self, File};
 use std::io::{BufWriter, Read};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 use vp9rs_core::backend::{
     encode_from_analysis, encode_from_packed_analysis, AnalysisBackend, CpuAnalysisBackend,
@@ -174,58 +175,94 @@ fn main() {
             color: kf_pkt,
             alpha: None,
         }];
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(1, 8);
+        let (work_tx, work_rx) =
+            mpsc::sync_channel::<(u32, vp9rs_core::backend::FrameAnalysis)>(workers * 2);
+        let work_rx = Arc::new(Mutex::new(work_rx));
+        let (done_tx, done_rx) = mpsc::channel::<(u32, WebmFrame)>();
+
         let mut scratch = AdapterScratch::new();
         let mut u_q_grid = vec![0i32; ((uv_w / 8) * (uv_h / 8) * 64) as usize];
         let mut v_q_grid = vec![0i32; ((uv_w / 8) * (uv_h / 8) * 64) as usize];
         let mut count = 1u32;
         let t_all = Instant::now();
-        while count < num_frames && read_one_yuv_frame(&mut file, w, h, &mut frame) {
-            let mvs = ctx
-                .run_full_vram_me_and_subpel(&frame.y, w, h, w, me_cfg)
-                .expect("me+subpel");
-            let (splits, leaf_origins) =
-                compute_adaptive_splits_from_mvs(w, h, &mvs).expect("splits");
-            let (res, chroma_res) = ctx
-                .run_full_vram_luma_and_chroma_adaptive_subpel_after_me(
-                    &leaf_origins,
-                    &frame.u,
-                    &frame.v,
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let rx = Arc::clone(&work_rx);
+                let tx = done_tx.clone();
+                scope.spawn(move || loop {
+                    let item = {
+                        let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.recv()
+                    };
+                    let Ok((idx, analysis)) = item else {
+                        break;
+                    };
+                    let pkt = encode_from_analysis(&analysis).expect("encode");
+                    let _ = tx.send((
+                        idx,
+                        WebmFrame {
+                            is_keyframe: false,
+                            timestamp_ms: u64::from(idx) * 1000 / 30,
+                            color: pkt,
+                            alpha: None,
+                        },
+                    ));
+                });
+            }
+            drop(done_tx);
+
+            while count < num_frames && read_one_yuv_frame(&mut file, w, h, &mut frame) {
+                let mvs = ctx
+                    .run_full_vram_me_and_subpel(&frame.y, w, h, w, me_cfg)
+                    .expect("me+subpel");
+                let (splits, leaf_origins) =
+                    compute_adaptive_splits_from_mvs(w, h, &mvs).expect("splits");
+                let (res, chroma_res) = ctx
+                    .run_full_vram_luma_and_chroma_adaptive_subpel_after_me(
+                        &leaf_origins,
+                        &frame.u,
+                        &frame.v,
+                        w,
+                        h,
+                        w,
+                        uv_w,
+                        uv_h,
+                        uv_w,
+                        q_idx,
+                    )
+                    .expect("fused luma+chroma adaptive subpel");
+                scatter_sparse(&chroma_res.u_entries, &mut u_q_grid);
+                scatter_sparse(&chroma_res.v_entries, &mut v_q_grid);
+                let analysis = sparse_gpu_to_frame_analysis_adaptive_subpel_with_scratch(
                     w,
                     h,
-                    w,
-                    uv_w,
-                    uv_h,
-                    uv_w,
+                    false,
                     q_idx,
+                    &res.as_view(),
+                    Some(ChromaUvCoeffs {
+                        u_8: &u_q_grid,
+                        v_8: &v_q_grid,
+                    }),
+                    &splits,
+                    &leaf_origins,
+                    &mut scratch,
                 )
-                .expect("fused luma+chroma adaptive subpel");
-            scatter_sparse(&chroma_res.u_entries, &mut u_q_grid);
-            scatter_sparse(&chroma_res.v_entries, &mut v_q_grid);
-            let analysis = sparse_gpu_to_frame_analysis_adaptive_subpel_with_scratch(
-                w,
-                h,
-                false,
-                q_idx,
-                &res.as_view(),
-                Some(ChromaUvCoeffs {
-                    u_8: &u_q_grid,
-                    v_8: &v_q_grid,
-                }),
-                &splits,
-                &leaf_origins,
-                &mut scratch,
-            )
-            .expect("adapter");
-            clear_sparse(&chroma_res.u_entries, &mut u_q_grid);
-            clear_sparse(&chroma_res.v_entries, &mut v_q_grid);
-            let pkt = encode_from_analysis(&analysis).expect("encode");
-            direct_frames.push(WebmFrame {
-                is_keyframe: false,
-                timestamp_ms: u64::from(count) * 1000 / 30,
-                color: pkt,
-                alpha: None,
-            });
-            count += 1;
+                .expect("adapter");
+                clear_sparse(&chroma_res.u_entries, &mut u_q_grid);
+                clear_sparse(&chroma_res.v_entries, &mut v_q_grid);
+                work_tx.send((count, analysis)).expect("send work");
+                count += 1;
+            }
+            drop(work_tx);
+        });
+        let mut encoded: Vec<(u32, WebmFrame)> = done_rx.into_iter().collect();
+        encoded.sort_by_key(|(idx, _)| *idx);
+        for (_, wf) in encoded {
+            direct_frames.push(wf);
         }
         {
             let mut f = BufWriter::new(File::create(out_webm).expect("create webm"));
@@ -233,9 +270,10 @@ fn main() {
         }
         let elapsed_ms = t_all.elapsed().as_secs_f64() * 1000.0;
         let bytes = fs::metadata(out_webm).expect("stat").len();
+        let ms_per_frame = elapsed_ms / f64::from((count - 1).max(1));
         println!(
-            "stream_mode=OK frames={count} elapsed_ms={elapsed_ms:.1} ms_per_frame={:.2} bytes={bytes}",
-            elapsed_ms / f64::from((count - 1).max(1))
+            "stream_mode=OK workers={workers} frames={count} elapsed_ms={elapsed_ms:.1} ms_per_frame={ms_per_frame:.2} fps={:.2} bytes={bytes}",
+            1000.0 / ms_per_frame
         );
         return;
     }
