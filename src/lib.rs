@@ -275,6 +275,7 @@ pub fn cpu_reference_idct8x8_add(dequant: &[i32], pred: &[u8]) -> Vec<u8> {
 
 /// Exact CPU reference matching `shaders/tx8x8_quant.wgsl` (`vp9rs_core::encoder::fdct8x8` + quant).
 pub fn cpu_reference_tx8x8_quant(residuals: &[i32], q_idx: u8) -> Vec<i32> {
+    assert!(q_idx > 0, "q_idx must be in 1..=255 for lossy GPU encoding");
     let dc_q = i32::from(vp9rs_core::tables::DC_QLOOKUP[usize::from(q_idx)]);
     let ac_q = i32::from(vp9rs_core::tables::AC_QLOOKUP[usize::from(q_idx)]);
     let dc_bias = dc_q >> 1;
@@ -288,7 +289,7 @@ pub fn cpu_reference_tx8x8_quant(residuals: &[i32], q_idx: u8) -> Vec<i32> {
     {
         let mut r16 = [0i16; 64];
         for i in 0..64 {
-            r16[i] = blk_in[i] as i16;
+            r16[i] = blk_in[i].clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
         }
         let dct = vp9rs_core::encoder::fdct8x8(&r16);
         for i in 0..64 {
