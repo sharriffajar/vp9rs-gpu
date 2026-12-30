@@ -1343,6 +1343,9 @@ impl WgpuContext {
         if !need_alloc {
             return;
         }
+        // Invalidate chroma bind groups that reference the previous luma mv_buf.
+        self.chroma_sparse_scratch = None;
+        self.chroma_full_scratch = None;
         let blocks_x = width / 8;
         let blocks_y = height / 8;
         let total_blocks = blocks_x * blocks_y;
@@ -1802,6 +1805,9 @@ impl WgpuContext {
         if !need_alloc {
             return;
         }
+        // Invalidate chroma bind groups that reference previous luma mv_buf/leaf_origins_buf.
+        self.chroma_sparse_scratch = None;
+        self.chroma_full_scratch = None;
         let blocks_x = width / 8;
         let blocks_y = height / 8;
         let total_blocks = blocks_x * blocks_y;
