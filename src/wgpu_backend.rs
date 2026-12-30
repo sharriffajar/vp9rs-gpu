@@ -3635,6 +3635,315 @@ impl WgpuContext {
         })
     }
 
+    /// Fused Phase B for adaptive subpel encoding: runs luma `vram_full_8x8` and chroma
+    /// `chroma_uv_full` (U+V) in a single GPU submit + count poll, then reads back both
+    /// sparse prefixes in a second fused submit + poll (cutting per-frame syncs from 5 to 3).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_full_vram_luma_and_chroma_adaptive_subpel_after_me(
+        &mut self,
+        leaf_origins: &[u32],
+        cur_u: &[u8],
+        cur_v: &[u8],
+        width: u32,
+        height: u32,
+        stride: u32,
+        uv_w: u32,
+        uv_h: u32,
+        uv_stride: u32,
+        q_idx: u8,
+    ) -> Result<(SparseVramFrame, SparseChromaFrame), GpuBackendError> {
+        const MAX_SPARSE: u32 = 1_048_576;
+        const MAX_CHROMA_SPARSE: u32 = 262_144;
+        const PLANE_V_FLAG: u32 = 0x8000_0000;
+        const USE_LEAF_FLAG: u32 = 0x4000_0000;
+        const USE_SUBPEL_FLAG: u32 = 0x2000_0000;
+
+        if q_idx == 0 {
+            return Err(GpuBackendError::InvalidDimensions(
+                "q_idx must be in 1..=255 for lossy GPU encoding".to_owned(),
+            ));
+        }
+        let blocks_x = width / 8;
+        let blocks_y = height / 8;
+        let total_blocks = blocks_x * blocks_y;
+        let need_leaf = total_blocks as usize;
+        if leaf_origins.len() < need_leaf {
+            return Err(GpuBackendError::InvalidDimensions(format!(
+                "leaf_origins too small: got {}, need {need_leaf}",
+                leaf_origins.len()
+            )));
+        }
+        validate_chroma_inputs(cur_u, cur_v, uv_w, uv_h, uv_stride, blocks_x)?;
+
+        let ls_check = self.full_scratch.as_ref().ok_or_else(|| {
+            GpuBackendError::DeviceError("call run_full_vram_me_and_subpel first".into())
+        })?;
+        if ls_check.width != width || ls_check.height != height || ls_check.stride != stride {
+            return Err(GpuBackendError::InvalidDimensions(format!(
+                "full_scratch dim mismatch: scratch={}x{}@{}, requested={width}x{height}@{stride}",
+                ls_check.width, ls_check.height, ls_check.stride
+            )));
+        }
+        self.ensure_chroma_full_scratch(uv_w, uv_h, uv_stride, blocks_x, MAX_CHROMA_SPARSE)?;
+
+        let dc_q = i32::from(vp9rs_core::tables::DC_QLOOKUP[usize::from(q_idx)]);
+        let ac_q = i32::from(vp9rs_core::tables::AC_QLOOKUP[usize::from(q_idx)]);
+        let dc_bias = dc_q >> 1;
+        let ac_bias = (ac_q * 3) >> 3;
+        let luma_tx_params: [u32; 12] = [
+            width,
+            height,
+            stride,
+            blocks_x,
+            blocks_y,
+            dc_q as u32,
+            ac_q as u32,
+            dc_bias as u32,
+            ac_bias as u32,
+            MAX_SPARSE,
+            2, // mv_mode = leaf_origins
+            1, // subpel_mode = true
+        ];
+
+        let uv_blocks_x = uv_w / 8;
+        let uv_blocks_y = uv_h / 8;
+        let uv_total_blocks = uv_blocks_x * uv_blocks_y;
+        let mode_flag = USE_LEAF_FLAG | USE_SUBPEL_FLAG;
+        let u_params: [u32; 12] = [
+            uv_w,
+            uv_h,
+            uv_stride,
+            uv_blocks_x,
+            uv_blocks_y,
+            blocks_x,
+            dc_q as u32,
+            ac_q as u32,
+            dc_bias as u32,
+            ac_bias as u32,
+            MAX_CHROMA_SPARSE,
+            mode_flag,
+        ];
+        let v_params: [u32; 12] = [
+            uv_w,
+            uv_h,
+            uv_stride,
+            uv_blocks_x,
+            uv_blocks_y,
+            blocks_x,
+            dc_q as u32,
+            ac_q as u32,
+            dc_bias as u32,
+            ac_bias as u32,
+            MAX_CHROMA_SPARSE,
+            PLANE_V_FLAG | mode_flag,
+        ];
+
+        let u_bytes = pack_plane_u32_le(cur_u, uv_stride, uv_h);
+        let v_bytes = pack_plane_u32_le(cur_v, uv_stride, uv_h);
+        let zero_count = 0u32.to_le_bytes();
+
+        let ls = self.full_scratch.as_ref().expect("full_scratch init");
+        let cs = self
+            .chroma_full_scratch
+            .as_ref()
+            .expect("chroma_full_scratch init");
+        let luma_flip = ls.flip;
+        let chroma_flip = cs.flip;
+
+        self.queue.write_buffer(
+            &ls.leaf_origins_buf,
+            0,
+            &u32_slice_to_le_bytes(&leaf_origins[..need_leaf]),
+        );
+        self.queue.write_buffer(
+            &ls.tx_params_buf,
+            0,
+            &u32_slice_to_le_bytes(&luma_tx_params),
+        );
+        self.queue.write_buffer(&ls.count_buf, 0, &zero_count);
+
+        self.queue.write_buffer(&cs.u_slot_a, 0, &u_bytes);
+        self.queue.write_buffer(&cs.v_slot_a, 0, &v_bytes);
+        self.queue
+            .write_buffer(&cs.u_params_buf, 0, &u32_slice_to_le_bytes(&u_params));
+        self.queue
+            .write_buffer(&cs.v_params_buf, 0, &u32_slice_to_le_bytes(&v_params));
+        self.queue.write_buffer(&cs.count_buf, 0, &zero_count);
+
+        let full_bg = if !luma_flip {
+            &ls.full_bg_ab
+        } else {
+            &ls.full_bg_ba
+        };
+        let (u_bg, v_bg) = if !chroma_flip {
+            (&cs.u_bg_ab, &cs.v_bg_ab)
+        } else {
+            (&cs.u_bg_ba, &cs.v_bg_ba)
+        };
+        let luma_groups = total_blocks.div_ceil(64);
+        let uv_groups = uv_total_blocks.div_ceil(64);
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("fused luma+chroma adaptive subpel encoder"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("fused luma+chroma pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.full_pipeline);
+            pass.set_bind_group(0, full_bg, &[]);
+            pass.dispatch_workgroups(luma_groups, 1, 1);
+            pass.set_pipeline(&self.chroma_full_pipeline);
+            pass.set_bind_group(0, u_bg, &[]);
+            pass.dispatch_workgroups(uv_groups, 1, 1);
+            pass.set_bind_group(0, v_bg, &[]);
+            pass.dispatch_workgroups(uv_groups, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&ls.count_buf, 0, &ls.count_staging, 0, 4);
+        encoder.copy_buffer_to_buffer(&cs.count_buf, 0, &cs.count_staging, 0, 4);
+        self.queue.submit(Some(encoder.finish()));
+
+        // Poll #1: read both 4-byte counts together.
+        let lc_slice = ls.count_staging.slice(..);
+        let cc_slice = cs.count_staging.slice(..);
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        lc_slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx1.send(res);
+        });
+        cc_slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx2.send(res);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        rx1.recv()
+            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
+            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
+        rx2.recv()
+            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
+            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
+
+        let lc_data = lc_slice.get_mapped_range();
+        let luma_nz = u32::from_le_bytes([lc_data[0], lc_data[1], lc_data[2], lc_data[3]]);
+        drop(lc_data);
+        ls.count_staging.unmap();
+
+        let cc_data = cc_slice.get_mapped_range();
+        let chroma_nz = u32::from_le_bytes([cc_data[0], cc_data[1], cc_data[2], cc_data[3]]);
+        drop(cc_data);
+        cs.count_staging.unmap();
+
+        if chroma_nz > MAX_CHROMA_SPARSE {
+            return Err(GpuBackendError::ReadbackError(format!(
+                "chroma sparse GPU output overflowed: total_nz={chroma_nz} > cap={MAX_CHROMA_SPARSE}"
+            )));
+        }
+
+        let luma_keep = luma_nz.min(MAX_SPARSE) as usize;
+        let chroma_keep = chroma_nz as usize;
+        let mut luma_entries = Vec::with_capacity(luma_keep);
+        let mut u_entries = Vec::new();
+        let mut v_entries = Vec::new();
+
+        // Poll #2: copy and map both populated sparse prefixes in a single submit + poll.
+        if luma_keep > 0 || chroma_keep > 0 {
+            let luma_bytes = (luma_keep as u64) * 8;
+            let chroma_bytes = (chroma_keep as u64) * 8;
+            let mut enc2 = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("fused sparse prefix readback encoder"),
+                });
+            if luma_keep > 0 {
+                enc2.copy_buffer_to_buffer(&ls.sparse_buf, 0, &ls.sparse_staging, 0, luma_bytes);
+            }
+            if chroma_keep > 0 {
+                enc2.copy_buffer_to_buffer(&cs.sparse_buf, 0, &cs.sparse_staging, 0, chroma_bytes);
+            }
+            self.queue.submit(Some(enc2.finish()));
+
+            let l_rx = if luma_keep > 0 {
+                let s = ls.sparse_staging.slice(..luma_bytes);
+                let (tx, rx) = std::sync::mpsc::channel();
+                s.map_async(wgpu::MapMode::Read, move |res| {
+                    let _ = tx.send(res);
+                });
+                Some((s, rx))
+            } else {
+                None
+            };
+            let c_rx = if chroma_keep > 0 {
+                let s = cs.sparse_staging.slice(..chroma_bytes);
+                let (tx, rx) = std::sync::mpsc::channel();
+                s.map_async(wgpu::MapMode::Read, move |res| {
+                    let _ = tx.send(res);
+                });
+                Some((s, rx))
+            } else {
+                None
+            };
+            self.device.poll(wgpu::Maintain::Wait);
+            if let Some((s, rx)) = l_rx {
+                rx.recv()
+                    .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
+                    .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
+                let data = s.get_mapped_range();
+                for chunk in data[..luma_keep * 8].as_chunks::<8>().0 {
+                    let idx = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    let qc = i32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                    luma_entries.push((idx, qc));
+                }
+                drop(data);
+                ls.sparse_staging.unmap();
+            }
+            if let Some((s, rx)) = c_rx {
+                rx.recv()
+                    .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
+                    .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
+                let data = s.get_mapped_range();
+                for chunk in data[..chroma_keep * 8].as_chunks::<8>().0 {
+                    let raw_idx = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    let qc = i32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                    if (raw_idx & PLANE_V_FLAG) != 0 {
+                        v_entries.push((raw_idx & !PLANE_V_FLAG, qc));
+                    } else {
+                        u_entries.push((raw_idx, qc));
+                    }
+                }
+                drop(data);
+                cs.sparse_staging.unmap();
+            }
+        }
+
+        let mvs = if ls.last_mvs.len() == need_leaf {
+            ls.last_mvs.clone()
+        } else {
+            Vec::new()
+        };
+
+        if let Some(ls) = &mut self.full_scratch {
+            ls.flip = !luma_flip;
+        }
+        if let Some(cs) = &mut self.chroma_full_scratch {
+            cs.flip = !chroma_flip;
+        }
+
+        Ok((
+            SparseVramFrame {
+                total_nz: luma_nz,
+                mvs,
+                entries: luma_entries,
+            },
+            SparseChromaFrame {
+                total_nz: chroma_nz,
+                u_entries,
+                v_entries,
+            },
+        ))
+    }
+
     /// Runs Pass 2b (`subpel_me.wgsl`, bit-exact VP9 8-tap half-pel -> quarter-pel refinement)
     /// over an 8x8 integer MV grid and returns `(dy_q8, dx_q8, best_sad)` in `1/8`-pel units.
     pub fn compute_subpel_me_grid(

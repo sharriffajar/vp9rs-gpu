@@ -185,21 +185,20 @@ fn main() {
                 .expect("me+subpel");
             let (splits, leaf_origins) =
                 compute_adaptive_splits_from_mvs(w, h, &mvs).expect("splits");
-            let res = ctx
-                .run_full_vram_pipeline_adaptive_subpel_after_me(
+            let (res, chroma_res) = ctx
+                .run_full_vram_luma_and_chroma_adaptive_subpel_after_me(
                     &leaf_origins,
+                    &frame.u,
+                    &frame.v,
                     w,
                     h,
                     w,
-                    me_cfg,
+                    uv_w,
+                    uv_h,
+                    uv_w,
                     q_idx,
                 )
-                .expect("full adaptive subpel");
-            let chroma_res = ctx
-                .run_chroma_full_adaptive_subpel_next(
-                    &frame.u, &frame.v, uv_w, uv_h, uv_w, luma_bx, q_idx,
-                )
-                .expect("chroma adaptive subpel");
+                .expect("fused luma+chroma adaptive subpel");
             scatter_sparse(&chroma_res.u_entries, &mut u_q_grid);
             scatter_sparse(&chroma_res.v_entries, &mut v_q_grid);
             let analysis = sparse_gpu_to_frame_analysis_adaptive_subpel_with_scratch(
@@ -285,7 +284,7 @@ fn main() {
     let mut total_nz_sum: u64 = 0;
     let mut chroma_nz_sum: u64 = 0;
     let mut gpu_luma_secs = 0.0f64;
-    let mut gpu_chroma_secs = 0.0f64;
+    let gpu_chroma_secs = 0.0f64;
     let mut adapter_enc_secs = 0.0f64;
     let mut scratch = AdapterScratch::new();
     let uv_len = ((uv_w / 8) * (uv_h / 8) * 64) as usize;
@@ -299,19 +298,22 @@ fn main() {
             .expect("full vram me+subpel");
         let (splits, leaf_origins) =
             compute_adaptive_splits_from_mvs(w, h, &mvs).expect("compute adaptive splits");
-        let res = ctx
-            .run_full_vram_pipeline_adaptive_subpel_after_me(&leaf_origins, w, h, w, me_cfg, q_idx)
-            .expect("full vram adaptive subpel gpu");
+        let (res, chroma_res) = ctx
+            .run_full_vram_luma_and_chroma_adaptive_subpel_after_me(
+                &leaf_origins,
+                &frame.u,
+                &frame.v,
+                w,
+                h,
+                w,
+                uv_w,
+                uv_h,
+                uv_w,
+                q_idx,
+            )
+            .expect("fused luma+chroma adaptive subpel gpu");
         gpu_luma_secs += t0.elapsed().as_secs_f64();
         total_nz_sum += u64::from(res.total_nz);
-
-        let tc = Instant::now();
-        let chroma_res = ctx
-            .run_chroma_full_adaptive_subpel_next(
-                &frame.u, &frame.v, uv_w, uv_h, uv_w, luma_bx, q_idx,
-            )
-            .expect("gpu chroma full adaptive subpel uv");
-        gpu_chroma_secs += tc.elapsed().as_secs_f64();
         chroma_nz_sum += u64::from(chroma_res.total_nz);
 
         let t1 = Instant::now();
