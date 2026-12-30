@@ -883,7 +883,12 @@ impl WgpuContext {
         residuals: &[i32],
         q_idx: u8,
     ) -> Result<Vec<i32>, GpuBackendError> {
-        if residuals.is_empty() || residuals.len() % 64 != 0 {
+        if q_idx == 0 {
+            return Err(GpuBackendError::InvalidDimensions(
+                "q_idx must be in 1..=255 for lossy GPU encoding".to_owned(),
+            ));
+        }
+        if residuals.is_empty() || !residuals.len().is_multiple_of(64) {
             return Err(GpuBackendError::InvalidDimensions(
                 "residuals length must be a positive multiple of 64".to_owned(),
             ));
@@ -1146,6 +1151,11 @@ impl WgpuContext {
         q_idx: u8,
     ) -> Result<VramFrameResult, GpuBackendError> {
         validate_me_inputs(cur_y, ref_y, width, height, stride)?;
+        if q_idx == 0 {
+            return Err(GpuBackendError::InvalidDimensions(
+                "q_idx must be in 1..=255 for lossy GPU encoding".to_owned(),
+            ));
+        }
         let blocks_x = width / 8;
         let blocks_y = height / 8;
         let total_blocks = blocks_x * blocks_y;
@@ -2335,6 +2345,11 @@ impl WgpuContext {
         const MAX_SPARSE: u32 = 1_048_576;
         if run_me {
             validate_me_inputs(cur_y, cur_y, width, height, stride)?;
+        }
+        if q_idx == 0 {
+            return Err(GpuBackendError::InvalidDimensions(
+                "q_idx must be in 1..=255 for lossy GPU encoding".to_owned(),
+            ));
         }
         self.ensure_full_scratch(width, height, stride, MAX_SPARSE);
 
