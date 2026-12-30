@@ -3016,8 +3016,14 @@ impl WgpuContext {
         let total_nz = u32::from_le_bytes([c_data[0], c_data[1], c_data[2], c_data[3]]);
         drop(c_data);
         s.count_staging.unmap();
+        if total_nz > MAX_CHROMA_SPARSE {
+            s.sparse_staging.unmap();
+            return Err(GpuBackendError::ReadbackError(format!(
+                "chroma sparse GPU output overflowed: total_nz={total_nz} > cap={MAX_CHROMA_SPARSE}"
+            )));
+        }
 
-        let keep = total_nz.min(MAX_CHROMA_SPARSE) as usize;
+        let keep = total_nz as usize;
         let sp_data = sp_slice.get_mapped_range();
         let mut u_entries = Vec::new();
         let mut v_entries = Vec::new();
@@ -3059,19 +3065,13 @@ impl WgpuContext {
         luma_blocks_x: u32,
         max_sparse: u32,
     ) -> Result<(), GpuBackendError> {
-        let luma_mv = if let Some(fs) = self.full_scratch.as_ref() {
-            &fs.mv_buf
-        } else {
-            &self
-                .sparse_scratch
-                .as_ref()
-                .ok_or_else(|| {
-                    GpuBackendError::DeviceError(
-                        "call push_full_vram_ref before chroma full pipeline".to_owned(),
-                    )
-                })?
-                .mv_buf
-        };
+        let full_scratch = self.full_scratch.as_ref().ok_or_else(|| {
+            GpuBackendError::DeviceError(
+                "call push_full_vram_ref before chroma full pipeline".to_owned(),
+            )
+        })?;
+        let luma_mv = &full_scratch.mv_buf;
+        let leaf_origins_buf = &full_scratch.leaf_origins_buf;
 
         let needs_alloc = match &self.chroma_full_scratch {
             Some(s) => {
@@ -3184,12 +3184,7 @@ impl WgpuContext {
                     },
                     wgpu::BindGroupEntry {
                         binding: 7,
-                        resource: self
-                            .full_scratch
-                            .as_ref()
-                            .expect("full_scratch required for chroma_full")
-                            .leaf_origins_buf
-                            .as_entire_binding(),
+                        resource: leaf_origins_buf.as_entire_binding(),
                     },
                 ],
             })
@@ -3475,8 +3470,14 @@ impl WgpuContext {
         let total_nz = u32::from_le_bytes([c_data[0], c_data[1], c_data[2], c_data[3]]);
         drop(c_data);
         s.count_staging.unmap();
+        if total_nz > MAX_CHROMA_SPARSE {
+            s.sparse_staging.unmap();
+            return Err(GpuBackendError::ReadbackError(format!(
+                "chroma sparse GPU output overflowed: total_nz={total_nz} > cap={MAX_CHROMA_SPARSE}"
+            )));
+        }
 
-        let keep = total_nz.min(MAX_CHROMA_SPARSE) as usize;
+        let keep = total_nz as usize;
         let sp_data = sp_slice.get_mapped_range();
         let mut u_entries = Vec::new();
         let mut v_entries = Vec::new();

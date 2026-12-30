@@ -584,7 +584,9 @@ fn walk_partition(
         true
     } else if let Some(sp) = adaptive_splits {
         if bs_mi >= 4 {
-            let s = sp[*split_idx];
+            let Some(&s) = sp.get(*split_idx) else {
+                panic!("adaptive_splits truncated at index {}", *split_idx);
+            };
             *split_idx += 1;
             s
         } else {
