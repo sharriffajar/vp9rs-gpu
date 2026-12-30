@@ -179,38 +179,65 @@ fn main() {
             .map(|n| n.get())
             .unwrap_or(2)
             .clamp(1, 8);
-        let (work_tx, work_rx) =
-            mpsc::sync_channel::<(u32, vp9rs_core::backend::FrameAnalysis)>(workers * 2);
+        type RawFrameJob = (
+            u32,
+            vp9rs_gpu::wgpu_backend::SparseVramFrame,
+            vp9rs_gpu::wgpu_backend::SparseChromaFrame,
+            Vec<bool>,
+            Vec<u32>,
+        );
+        let (work_tx, work_rx) = mpsc::sync_channel::<RawFrameJob>(workers * 2);
         let work_rx = Arc::new(Mutex::new(work_rx));
         let (done_tx, done_rx) = mpsc::channel::<(u32, WebmFrame)>();
 
-        let mut scratch = AdapterScratch::new();
-        let mut u_q_grid = vec![0i32; ((uv_w / 8) * (uv_h / 8) * 64) as usize];
-        let mut v_q_grid = vec![0i32; ((uv_w / 8) * (uv_h / 8) * 64) as usize];
         let mut count = 1u32;
         let t_all = Instant::now();
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 let rx = Arc::clone(&work_rx);
                 let tx = done_tx.clone();
-                scope.spawn(move || loop {
-                    let item = {
-                        let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.recv()
-                    };
-                    let Ok((idx, analysis)) = item else {
-                        break;
-                    };
-                    let pkt = encode_from_analysis(&analysis).expect("encode");
-                    let _ = tx.send((
-                        idx,
-                        WebmFrame {
-                            is_keyframe: false,
-                            timestamp_ms: u64::from(idx) * 1000 / 30,
-                            color: pkt,
-                            alpha: None,
-                        },
-                    ));
+                scope.spawn(move || {
+                    let mut scratch = AdapterScratch::new();
+                    let mut u_q_grid = vec![0i32; ((uv_w / 8) * (uv_h / 8) * 64) as usize];
+                    let mut v_q_grid = vec![0i32; ((uv_w / 8) * (uv_h / 8) * 64) as usize];
+                    loop {
+                        let item = {
+                            let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.recv()
+                        };
+                        let Ok((idx, res, chroma_res, splits, leaf_origins)) = item else {
+                            break;
+                        };
+                        scatter_sparse(&chroma_res.u_entries, &mut u_q_grid);
+                        scatter_sparse(&chroma_res.v_entries, &mut v_q_grid);
+                        let analysis = sparse_gpu_to_frame_analysis_adaptive_subpel_with_scratch(
+                            w,
+                            h,
+                            false,
+                            q_idx,
+                            &res.as_view(),
+                            Some(ChromaUvCoeffs {
+                                u_8: &u_q_grid,
+                                v_8: &v_q_grid,
+                            }),
+                            &splits,
+                            &leaf_origins,
+                            &mut scratch,
+                        )
+                        .expect("adapter");
+                        clear_sparse(&chroma_res.u_entries, &mut u_q_grid);
+                        clear_sparse(&chroma_res.v_entries, &mut v_q_grid);
+                        let pkt = encode_from_analysis(&analysis).expect("encode");
+                        let _ = tx.send((
+                            idx,
+                            WebmFrame {
+                                is_keyframe: false,
+                                timestamp_ms: u64::from(idx) * 1000 / 30,
+                                color: pkt,
+                                alpha: None,
+                            },
+                        ));
+                    }
                 });
             }
             drop(done_tx);
@@ -235,26 +262,9 @@ fn main() {
                         q_idx,
                     )
                     .expect("fused luma+chroma adaptive subpel");
-                scatter_sparse(&chroma_res.u_entries, &mut u_q_grid);
-                scatter_sparse(&chroma_res.v_entries, &mut v_q_grid);
-                let analysis = sparse_gpu_to_frame_analysis_adaptive_subpel_with_scratch(
-                    w,
-                    h,
-                    false,
-                    q_idx,
-                    &res.as_view(),
-                    Some(ChromaUvCoeffs {
-                        u_8: &u_q_grid,
-                        v_8: &v_q_grid,
-                    }),
-                    &splits,
-                    &leaf_origins,
-                    &mut scratch,
-                )
-                .expect("adapter");
-                clear_sparse(&chroma_res.u_entries, &mut u_q_grid);
-                clear_sparse(&chroma_res.v_entries, &mut v_q_grid);
-                work_tx.send((count, analysis)).expect("send work");
+                work_tx
+                    .send((count, res, chroma_res, splits, leaf_origins))
+                    .expect("send work");
                 count += 1;
             }
             drop(work_tx);
