@@ -306,6 +306,45 @@ fn pack_bytes_padded_u32_le(bytes: &[u8]) -> Cow<'_, [u8]> {
     }
 }
 
+fn read_sparse_prefix(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    sparse_buf: &wgpu::Buffer,
+    sparse_staging: &wgpu::Buffer,
+    keep: usize,
+) -> Result<Vec<(u32, i32)>, GpuBackendError> {
+    if keep == 0 {
+        return Ok(Vec::new());
+    }
+    let byte_len = (keep as u64) * 8;
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("sparse prefix readback encoder"),
+    });
+    enc.copy_buffer_to_buffer(sparse_buf, 0, sparse_staging, 0, byte_len);
+    queue.submit(Some(enc.finish()));
+
+    let sp_slice = sparse_staging.slice(..byte_len);
+    let (tx, rx) = std::sync::mpsc::channel();
+    sp_slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    device.poll(wgpu::Maintain::Wait);
+    rx.recv()
+        .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
+        .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
+
+    let sp_data = sp_slice.get_mapped_range();
+    let mut entries = Vec::with_capacity(keep);
+    for chunk in sp_data[..keep * 8].as_chunks::<8>().0 {
+        let idx = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let qc = i32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        entries.push((idx, qc));
+    }
+    drop(sp_data);
+    sparse_staging.unmap();
+    Ok(entries)
+}
+
 fn u32_slice_to_le_bytes(words: &[u32]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(words.len() * 4);
     for &w in words {
@@ -1605,7 +1644,6 @@ impl WgpuContext {
         let blocks_y = height / 8;
         let total_blocks = blocks_x * blocks_y;
         let mv_bytes_len = (total_blocks as u64) * 8;
-        let sparse_bytes_len = (MAX_SPARSE as u64) * 8;
 
         let dc_q = i32::from(vp9rs_core::tables::DC_QLOOKUP[usize::from(q_idx)]);
         let ac_q = i32::from(vp9rs_core::tables::AC_QLOOKUP[usize::from(q_idx)]);
@@ -1668,32 +1706,23 @@ impl WgpuContext {
         }
         encoder.copy_buffer_to_buffer(&s.mv_buf, 0, &s.mv_staging, 0, mv_bytes_len);
         encoder.copy_buffer_to_buffer(&s.count_buf, 0, &s.count_staging, 0, 4);
-        encoder.copy_buffer_to_buffer(&s.sparse_buf, 0, &s.sparse_staging, 0, sparse_bytes_len);
         self.queue.submit(Some(encoder.finish()));
 
         let mv_slice = s.mv_staging.slice(..);
         let cnt_slice = s.count_staging.slice(..);
-        let sp_slice = s.sparse_staging.slice(..);
         let (tx1, rx1) = std::sync::mpsc::channel();
         let (tx2, rx2) = std::sync::mpsc::channel();
-        let (tx3, rx3) = std::sync::mpsc::channel();
         mv_slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx1.send(res);
         });
         cnt_slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx2.send(res);
         });
-        sp_slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx3.send(res);
-        });
         self.device.poll(wgpu::Maintain::Wait);
         rx1.recv()
             .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
             .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
         rx2.recv()
-            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
-            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
-        rx3.recv()
             .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
             .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
 
@@ -1713,15 +1742,13 @@ impl WgpuContext {
         s.count_staging.unmap();
 
         let keep = total_nz.min(MAX_SPARSE) as usize;
-        let sp_data = sp_slice.get_mapped_range();
-        let mut entries = Vec::with_capacity(keep);
-        for chunk in sp_data[..keep * 8].as_chunks::<8>().0 {
-            let idx = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            let qc = i32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-            entries.push((idx, qc));
-        }
-        drop(sp_data);
-        s.sparse_staging.unmap();
+        let entries = read_sparse_prefix(
+            &self.device,
+            &self.queue,
+            &s.sparse_buf,
+            &s.sparse_staging,
+            keep,
+        )?;
 
         // Zero-copy VRAM ping-pong: this frame's cur_y becomes the next frame's ref_y.
         if let Some(s) = &mut self.sparse_scratch {
@@ -2402,7 +2429,6 @@ impl WgpuContext {
         let blocks_y = height / 8;
         let total_blocks = blocks_x * blocks_y;
         let mv_bytes_len = (total_blocks as u64) * 8;
-        let sparse_bytes_len = (MAX_SPARSE as u64) * 8;
 
         let dc_q = i32::from(vp9rs_core::tables::DC_QLOOKUP[usize::from(q_idx)]);
         let ac_q = i32::from(vp9rs_core::tables::AC_QLOOKUP[usize::from(q_idx)]);
@@ -2476,32 +2502,23 @@ impl WgpuContext {
         }
         encoder.copy_buffer_to_buffer(&s.mv_buf, 0, &s.mv_staging, 0, mv_bytes_len);
         encoder.copy_buffer_to_buffer(&s.count_buf, 0, &s.count_staging, 0, 4);
-        encoder.copy_buffer_to_buffer(&s.sparse_buf, 0, &s.sparse_staging, 0, sparse_bytes_len);
         self.queue.submit(Some(encoder.finish()));
 
         let mv_slice = s.mv_staging.slice(..);
         let cnt_slice = s.count_staging.slice(..);
-        let sp_slice = s.sparse_staging.slice(..);
         let (tx1, rx1) = std::sync::mpsc::channel();
         let (tx2, rx2) = std::sync::mpsc::channel();
-        let (tx3, rx3) = std::sync::mpsc::channel();
         mv_slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx1.send(res);
         });
         cnt_slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx2.send(res);
         });
-        sp_slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx3.send(res);
-        });
         self.device.poll(wgpu::Maintain::Wait);
         rx1.recv()
             .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
             .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
         rx2.recv()
-            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
-            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
-        rx3.recv()
             .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
             .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
 
@@ -2521,15 +2538,13 @@ impl WgpuContext {
         s.count_staging.unmap();
 
         let keep = total_nz.min(MAX_SPARSE) as usize;
-        let sp_data = sp_slice.get_mapped_range();
-        let mut entries = Vec::with_capacity(keep);
-        for chunk in sp_data[..keep * 8].as_chunks::<8>().0 {
-            let idx = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            let qc = i32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-            entries.push((idx, qc));
-        }
-        drop(sp_data);
-        s.sparse_staging.unmap();
+        let entries = read_sparse_prefix(
+            &self.device,
+            &self.queue,
+            &s.sparse_buf,
+            &s.sparse_staging,
+            keep,
+        )?;
 
         // Zero-copy VRAM ping-pong: this frame's recon becomes next frame's ref!
         if let Some(s) = &mut self.full_scratch {
@@ -3076,7 +3091,6 @@ impl WgpuContext {
         let u_bytes = pack_plane_u32_le(cur_u, uv_stride, uv_h);
         let v_bytes = pack_plane_u32_le(cur_v, uv_stride, uv_h);
         let zero_count = 0u32.to_le_bytes();
-        let sparse_bytes_len = (MAX_CHROMA_SPARSE as u64) * 8;
 
         let s = self
             .chroma_sparse_scratch
@@ -3120,25 +3134,16 @@ impl WgpuContext {
             pass.dispatch_workgroups(groups, 1, 1);
         }
         encoder.copy_buffer_to_buffer(&s.count_buf, 0, &s.count_staging, 0, 4);
-        encoder.copy_buffer_to_buffer(&s.sparse_buf, 0, &s.sparse_staging, 0, sparse_bytes_len);
         self.queue.submit(Some(encoder.finish()));
 
-        // Read count first, then only the populated prefix of sparse_staging.
+        // Two-step readback: fetch total_nz (4 B) first, then copy only the populated prefix.
         let c_slice = s.count_staging.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         c_slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        let sp_slice = s.sparse_staging.slice(..);
-        let (tx2, rx2) = std::sync::mpsc::channel();
-        sp_slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx2.send(res);
-        });
         self.device.poll(wgpu::Maintain::Wait);
         rx.recv()
-            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
-            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
-        rx2.recv()
             .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
             .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
 
@@ -3147,38 +3152,28 @@ impl WgpuContext {
         drop(c_data);
         s.count_staging.unmap();
         if total_nz > MAX_CHROMA_SPARSE {
-            s.sparse_staging.unmap();
             return Err(GpuBackendError::ReadbackError(format!(
                 "chroma sparse GPU output overflowed: total_nz={total_nz} > cap={MAX_CHROMA_SPARSE}"
             )));
         }
 
         let keep = total_nz as usize;
-        let sp_data = sp_slice.get_mapped_range();
+        let raw_entries = read_sparse_prefix(
+            &self.device,
+            &self.queue,
+            &s.sparse_buf,
+            &s.sparse_staging,
+            keep,
+        )?;
         let mut u_entries = Vec::new();
         let mut v_entries = Vec::new();
-        for i in 0..keep {
-            let off = i * 8;
-            let raw_idx = u32::from_le_bytes([
-                sp_data[off],
-                sp_data[off + 1],
-                sp_data[off + 2],
-                sp_data[off + 3],
-            ]);
-            let qcoeff = i32::from_le_bytes([
-                sp_data[off + 4],
-                sp_data[off + 5],
-                sp_data[off + 6],
-                sp_data[off + 7],
-            ]);
+        for (raw_idx, qcoeff) in raw_entries {
             if (raw_idx & PLANE_V_FLAG) != 0 {
                 v_entries.push((raw_idx & !PLANE_V_FLAG, qcoeff));
             } else {
                 u_entries.push((raw_idx, qcoeff));
             }
         }
-        drop(sp_data);
-        s.sparse_staging.unmap();
         s.flip = !flip;
 
         Ok(SparseChromaFrame {
@@ -3543,7 +3538,6 @@ impl WgpuContext {
         let u_bytes = pack_plane_u32_le(cur_u, uv_stride, uv_h);
         let v_bytes = pack_plane_u32_le(cur_v, uv_stride, uv_h);
         let zero_count = 0u32.to_le_bytes();
-        let sparse_bytes_len = (MAX_CHROMA_SPARSE as u64) * 8;
 
         let s = self
             .chroma_full_scratch
@@ -3582,24 +3576,16 @@ impl WgpuContext {
             pass.dispatch_workgroups(groups, 1, 1);
         }
         encoder.copy_buffer_to_buffer(&s.count_buf, 0, &s.count_staging, 0, 4);
-        encoder.copy_buffer_to_buffer(&s.sparse_buf, 0, &s.sparse_staging, 0, sparse_bytes_len);
         self.queue.submit(Some(encoder.finish()));
 
+        // Two-step readback: fetch total_nz (4 B) first, then copy only the populated prefix.
         let c_slice = s.count_staging.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         c_slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        let sp_slice = s.sparse_staging.slice(..);
-        let (tx2, rx2) = std::sync::mpsc::channel();
-        sp_slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx2.send(res);
-        });
         self.device.poll(wgpu::Maintain::Wait);
         rx.recv()
-            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
-            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
-        rx2.recv()
             .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
             .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
 
@@ -3608,38 +3594,28 @@ impl WgpuContext {
         drop(c_data);
         s.count_staging.unmap();
         if total_nz > MAX_CHROMA_SPARSE {
-            s.sparse_staging.unmap();
             return Err(GpuBackendError::ReadbackError(format!(
                 "chroma sparse GPU output overflowed: total_nz={total_nz} > cap={MAX_CHROMA_SPARSE}"
             )));
         }
 
         let keep = total_nz as usize;
-        let sp_data = sp_slice.get_mapped_range();
+        let raw_entries = read_sparse_prefix(
+            &self.device,
+            &self.queue,
+            &s.sparse_buf,
+            &s.sparse_staging,
+            keep,
+        )?;
         let mut u_entries = Vec::new();
         let mut v_entries = Vec::new();
-        for i in 0..keep {
-            let off = i * 8;
-            let raw_idx = u32::from_le_bytes([
-                sp_data[off],
-                sp_data[off + 1],
-                sp_data[off + 2],
-                sp_data[off + 3],
-            ]);
-            let qcoeff = i32::from_le_bytes([
-                sp_data[off + 4],
-                sp_data[off + 5],
-                sp_data[off + 6],
-                sp_data[off + 7],
-            ]);
+        for (raw_idx, qcoeff) in raw_entries {
             if (raw_idx & PLANE_V_FLAG) != 0 {
                 v_entries.push((raw_idx & !PLANE_V_FLAG, qcoeff));
             } else {
                 u_entries.push((raw_idx, qcoeff));
             }
         }
-        drop(sp_data);
-        s.sparse_staging.unmap();
         s.flip = !flip;
 
         Ok(SparseChromaFrame {
