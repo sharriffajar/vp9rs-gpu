@@ -79,27 +79,136 @@ pub fn cpu_reference_subpel_me_grid(
             bx_count * by_count
         )));
     }
+    let w = width as i32;
+    let h = height as i32;
+    let s = stride as i32;
+    let load_clamped = |buf: &[u8], x: i32, y: i32| -> i32 {
+        let cx = x.clamp(0, w - 1) as usize;
+        let cy = y.clamp(0, h - 1) as usize;
+        i32::from(buf[cy * (s as usize) + cx])
+    };
+    let get_tap = |phase_q4: i32, t: usize| -> i32 {
+        match phase_q4 {
+            0 => [0, 0, 0, 128, 0, 0, 0, 0][t],
+            4 => [-1, 4, -16, 112, 37, -11, 4, -1][t],
+            8 => [-1, 6, -19, 78, 78, -19, 6, -1][t],
+            _ => [-1, 4, -11, 37, 112, -16, 4, -1][t],
+        }
+    };
+    // Matches shaders/subpel_me.wgsl exact 8-tap EIGHTTAP_REGULAR search
+    // (decoupled from vp9rs_core::me::refine_subpel_8tap_rd's bilinear search shortcut).
+    let sad_subpel_8x8 = |x0: i32, y0: i32, my8: i32, mx8: i32, limit: u32| -> u32 {
+        let my_q4 = my8 * 2;
+        let mx_q4 = mx8 * 2;
+        let iy_base = my_q4 >> 4;
+        let ix_base = mx_q4 >> 4;
+        let py = my_q4 - iy_base * 16;
+        let px = mx_q4 - ix_base * 16;
+        let mut sad = 0u32;
+        if py == 0 && px == 0 {
+            for r in 0..8 {
+                for c in 0..8 {
+                    let cv = load_clamped(cur_y, x0 + c, y0 + r);
+                    let rv = load_clamped(ref_y, x0 + ix_base + c, y0 + iy_base + r);
+                    sad += cv.abs_diff(rv);
+                }
+                if sad >= limit {
+                    return sad;
+                }
+            }
+            return sad;
+        }
+        if py == 0 {
+            for r in 0..8 {
+                let ry = y0 + iy_base + r;
+                for c in 0..8 {
+                    let rx = x0 + ix_base + c;
+                    let mut sum = 0i32;
+                    for t in 0..8 {
+                        sum += load_clamped(ref_y, rx + t as i32 - 3, ry) * get_tap(px, t);
+                    }
+                    let pv = ((sum + 64) >> 7).clamp(0, 255);
+                    let cv = load_clamped(cur_y, x0 + c, y0 + r);
+                    sad += cv.abs_diff(pv);
+                }
+                if sad >= limit {
+                    return sad;
+                }
+            }
+            return sad;
+        }
+        let mut tmp = [0i32; 120];
+        for r in 0..15 {
+            let ry = y0 + iy_base + r as i32 - 3;
+            for c in 0..8 {
+                let rx = x0 + ix_base + c as i32;
+                let sum = if px == 0 {
+                    load_clamped(ref_y, rx, ry)
+                } else {
+                    let mut acc = 0i32;
+                    for t in 0..8 {
+                        acc += load_clamped(ref_y, rx + t as i32 - 3, ry) * get_tap(px, t);
+                    }
+                    ((acc + 64) >> 7).clamp(0, 255)
+                };
+                tmp[r * 8 + c] = sum;
+            }
+        }
+        for r in 0..8 {
+            for c in 0..8 {
+                let mut sum = 0i32;
+                for t in 0..8 {
+                    sum += tmp[(r + t) * 8 + c] * get_tap(py, t);
+                }
+                let pv = ((sum + 64) >> 7).clamp(0, 255);
+                let cv = load_clamped(cur_y, x0 + c as i32, y0 + r as i32);
+                sad += cv.abs_diff(pv);
+            }
+            if sad >= limit {
+                return sad;
+            }
+        }
+        sad
+    };
+
+    const RING: [(i32, i32); 8] = [
+        (-1, 0),
+        (1, 0),
+        (0, -1),
+        (0, 1),
+        (-1, -1),
+        (-1, 1),
+        (1, -1),
+        (1, 1),
+    ];
     let mut out = Vec::with_capacity(bx_count * by_count);
     for by in 0..by_count {
         for bx in 0..bx_count {
             let mv = int_mvs[by * bx_count + bx];
-            let ((dy8, dx8), sad) = vp9rs_core::me::refine_subpel_8tap(
-                cur_y,
-                ref_y,
-                stride as usize,
-                width as usize,
-                height as usize,
-                bx * 8,
-                by * 8,
-                8,
-                8,
-                isize::from(mv.dy),
-                isize::from(mv.dx),
-            );
+            let x0 = (bx * 8) as i32;
+            let y0 = (by * 8) as i32;
+            let mut best_my8 = i32::from(mv.dy) * 8;
+            let mut best_mx8 = i32::from(mv.dx) * 8;
+            let mut best_sad = sad_subpel_8x8(x0, y0, best_my8, best_mx8, u32::MAX);
+            for step in [4i32, 2i32] {
+                if best_sad > 0 {
+                    let (base_y, base_x) = (best_my8, best_mx8);
+                    for (dy, dx) in RING {
+                        let cy = base_y + dy * step;
+                        let cx = base_x + dx * step;
+                        let cand = sad_subpel_8x8(x0, y0, cy, cx, best_sad);
+                        if cand < best_sad {
+                            best_sad = cand;
+                            best_my8 = cy;
+                            best_mx8 = cx;
+                        }
+                    }
+                }
+            }
             out.push(MvCandidate {
-                dy: dy8 as i16,
-                dx: dx8 as i16,
-                sad,
+                dy: best_my8 as i16,
+                dx: best_mx8 as i16,
+                sad: best_sad,
             });
         }
     }
