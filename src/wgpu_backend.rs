@@ -1412,12 +1412,19 @@ impl WgpuContext {
             let _ = tx2.send(res);
         });
         self.device.poll(wgpu::Maintain::Wait);
-        rx1.recv()
-            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
-            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
-        rx2.recv()
-            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
-            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
+        let r1 = rx1
+            .recv()
+            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))
+            .and_then(|r| r.map_err(|e| GpuBackendError::ReadbackError(e.to_string())));
+        let r2 = rx2
+            .recv()
+            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))
+            .and_then(|r| r.map_err(|e| GpuBackendError::ReadbackError(e.to_string())));
+        if let Err(e) = r1.and(r2) {
+            s.mv_staging.unmap();
+            s.qcoeff_staging.unmap();
+            return Err(e);
+        }
 
         let mv_data = mv_slice.get_mapped_range();
         let mut mvs = Vec::with_capacity(total_blocks as usize);
@@ -1721,12 +1728,19 @@ impl WgpuContext {
             let _ = tx2.send(res);
         });
         self.device.poll(wgpu::Maintain::Wait);
-        rx1.recv()
-            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
-            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
-        rx2.recv()
-            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
-            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
+        let r1 = rx1
+            .recv()
+            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))
+            .and_then(|r| r.map_err(|e| GpuBackendError::ReadbackError(e.to_string())));
+        let r2 = rx2
+            .recv()
+            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))
+            .and_then(|r| r.map_err(|e| GpuBackendError::ReadbackError(e.to_string())));
+        if let Err(e) = r1.and(r2) {
+            s.mv_staging.unmap();
+            s.qcoeff_staging.unmap();
+            return Err(e);
+        }
 
         let mv_data = mv_slice.get_mapped_range();
         let mut mvs = Vec::with_capacity(total_blocks as usize);
@@ -3835,12 +3849,19 @@ impl WgpuContext {
             let _ = tx2.send(res);
         });
         self.device.poll(wgpu::Maintain::Wait);
-        rx1.recv()
-            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
-            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
-        rx2.recv()
-            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?
-            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))?;
+        let r1 = rx1
+            .recv()
+            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))
+            .and_then(|r| r.map_err(|e| GpuBackendError::ReadbackError(e.to_string())));
+        let r2 = rx2
+            .recv()
+            .map_err(|e| GpuBackendError::ReadbackError(e.to_string()))
+            .and_then(|r| r.map_err(|e| GpuBackendError::ReadbackError(e.to_string())));
+        if let Err(e) = r1.and(r2) {
+            s.mv_staging.unmap();
+            s.qcoeff_staging.unmap();
+            return Err(e);
+        }
 
         let lc_data = lc_slice.get_mapped_range();
         let luma_nz = u32::from_le_bytes([lc_data[0], lc_data[1], lc_data[2], lc_data[3]]);
