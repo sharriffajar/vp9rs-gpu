@@ -44,3 +44,32 @@ jobs:
 
       - name: Documentation (no default features)
         run: cargo doc --locked --no-deps --no-default-features
+
+  wgsl-lavapipe:
+    name: WGSL validation (naga) & lavapipe smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Vulkan software ICD (lavapipe)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
+
+      - name: Validate all WGSL shaders with naga-cli
+        run: |
+          cargo install naga-cli --version 24.0.0 --locked
+          for shader in shaders/*.wgsl; do
+            echo "Validating $shader"
+            naga "$shader"
+          done
+
+      - name: Run gpu_smoke on lavapipe
+        env:
+          WGPU_BACKEND: vulkan
+          VP9RS_GPU_ALLOW_SOFTWARE: "1"
+        run: cargo run --locked --release --features gpu --example gpu_smoke
