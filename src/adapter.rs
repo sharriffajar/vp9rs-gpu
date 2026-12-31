@@ -820,6 +820,7 @@ fn walk_partition(
         tx_32: false,
         y_mode: 0,
         uv_mode: 0,
+        is_intra: false,
     });
 
     if nz_y || nz_u || nz_v {
