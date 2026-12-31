@@ -272,6 +272,7 @@ pub struct WgpuContext {
     lf_scratch: Option<LfScratch>,
     fused_scratch: Option<FusedScratch>,
     sparse_scratch: Option<SparseScratch>,
+    last_luma_was_full: bool,
     idct_scratch: Option<IdctScratch>,
     full_scratch: Option<FullVramScratch>,
     lf_apply_scratch: Option<LfApplyScratch>,
@@ -769,6 +770,7 @@ impl WgpuContext {
             lf_vert_pipeline,
             chroma_sparse_pipeline,
             chroma_sparse_scratch: None,
+            last_luma_was_full: false,
             chroma_full_pipeline,
             chroma_full_scratch: None,
             subpel_pipeline,
@@ -1624,6 +1626,10 @@ impl WgpuContext {
         const MAX_SPARSE: u32 = 1_048_576; // 8 MiB sparse readback cap
         validate_me_inputs(ref_y, ref_y, width, height, stride)?;
         self.ensure_sparse_scratch(width, height, stride, MAX_SPARSE);
+        if self.last_luma_was_full {
+            self.chroma_sparse_scratch = None;
+            self.last_luma_was_full = false;
+        }
         let ref_bytes = pack_plane_u32_le(ref_y, stride, height);
         let s = self.sparse_scratch.as_mut().expect("sparse_scratch init");
         s.flip = false; // next call writes cur into slot_a, reads ref from slot_b
@@ -1651,6 +1657,10 @@ impl WgpuContext {
             ));
         }
         self.ensure_sparse_scratch(width, height, stride, MAX_SPARSE);
+        if self.last_luma_was_full {
+            self.chroma_sparse_scratch = None;
+            self.last_luma_was_full = false;
+        }
 
         let blocks_x = width / 8;
         let blocks_y = height / 8;
@@ -2170,9 +2180,14 @@ impl WgpuContext {
         const MAX_SPARSE: u32 = 1_048_576;
         validate_me_inputs(ref_y, ref_y, width, height, stride)?;
         self.ensure_full_scratch(width, height, stride, MAX_SPARSE);
+        if !self.last_luma_was_full {
+            self.chroma_sparse_scratch = None;
+            self.last_luma_was_full = true;
+        }
         let ref_bytes = pack_plane_u32_le(ref_y, stride, height);
         let s = self.full_scratch.as_mut().expect("full_scratch init");
         s.flip = false; // ref in slot_b, recon written to slot_c
+        s.last_mvs.clear();
         self.queue.write_buffer(&s.slot_b, 0, &ref_bytes);
         Ok(())
     }
@@ -2521,6 +2536,9 @@ impl WgpuContext {
             pass.dispatch_workgroups(groups, 1, 1);
         }
         let reuse_cached_mvs = !run_me && s.last_mvs.len() == total_blocks as usize;
+        if run_me {
+            s.last_mvs.clear();
+        }
         if !reuse_cached_mvs {
             encoder.copy_buffer_to_buffer(&s.mv_buf, 0, &s.mv_staging, 0, mv_bytes_len);
         }
@@ -2893,7 +2911,22 @@ impl WgpuContext {
         luma_blocks_x: u32,
         max_sparse: u32,
     ) -> Result<(), GpuBackendError> {
-        let luma_mv = if let Some(ss) = self.sparse_scratch.as_ref() {
+        let luma_mv = if self.last_luma_was_full {
+            if let Some(fs) = self.full_scratch.as_ref() {
+                &fs.mv_buf
+            } else {
+                &self
+                    .sparse_scratch
+                    .as_ref()
+                    .ok_or_else(|| {
+                        GpuBackendError::DeviceError(
+                            "call push_sparse_ref or push_full_vram_ref before chroma sparse pipeline"
+                                .to_owned(),
+                        )
+                    })?
+                    .mv_buf
+            }
+        } else if let Some(ss) = self.sparse_scratch.as_ref() {
             &ss.mv_buf
         } else {
             &self

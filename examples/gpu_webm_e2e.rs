@@ -337,7 +337,6 @@ fn main() {
     let mut total_nz_sum: u64 = 0;
     let mut chroma_nz_sum: u64 = 0;
     let mut gpu_luma_secs = 0.0f64;
-    let gpu_chroma_secs = 0.0f64;
     let mut adapter_enc_secs = 0.0f64;
     let mut scratch = AdapterScratch::new();
     let uv_len = ((uv_w / 8) * (uv_h / 8) * 64) as usize;
@@ -401,7 +400,6 @@ fn main() {
     }
     let inter_count = (num_frames - 1) as f64;
     let gpu_ms = gpu_luma_secs * 1000.0 / inter_count;
-    let chroma_ms = gpu_chroma_secs * 1000.0 / inter_count;
     let adapt_ms = adapter_enc_secs * 1000.0 / inter_count;
     let avg_nz = total_nz_sum as f64 / inter_count;
     let avg_c_nz = chroma_nz_sum as f64 / inter_count;
@@ -427,8 +425,7 @@ fn main() {
         dense_coeffs as u64
     );
     println!(
-        "gpu_chroma_uv_vram_960x540={chroma_ms:.2}ms/frame ({:.1} fps) avg_nz={avg_c_nz:.0}/{} ({c_sparsity_pct:.1}% zeros)",
-        1000.0 / chroma_ms,
+        "gpu_chroma_uv_vram_960x540=fused_with_luma avg_nz={avg_c_nz:.0}/{} ({c_sparsity_pct:.1}% zeros)",
         dense_c_coeffs as u64
     );
     println!(
