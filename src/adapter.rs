@@ -27,6 +27,9 @@ pub struct ChromaUvCoeffs<'a> {
 }
 
 /// Default `LossyConfig` matching the GPU 8x8 fixed-partition (`adaptive_split = false`) path.
+///
+/// `loop_filter_level` is forced to `0` until the GPU loop filter pass is wired into the
+/// closed-loop VRAM reconstruction buffers, preventing encoder/decoder reference drift.
 #[must_use]
 pub fn gpu_lossy_config(q_idx: u8, is_keyframe: bool) -> LossyConfig {
     let mut cfg = LossyConfig::new(q_idx);
@@ -36,6 +39,7 @@ pub fn gpu_lossy_config(q_idx: u8, is_keyframe: bool) -> LossyConfig {
     cfg.tx_select = false;
     cfg.intra_modes = false;
     cfg.adaptive_split = false;
+    cfg.loop_filter_level = 0;
     cfg.inter_me = !is_keyframe;
     cfg
 }

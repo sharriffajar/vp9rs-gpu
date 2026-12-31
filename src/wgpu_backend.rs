@@ -1743,7 +1743,12 @@ impl WgpuContext {
         drop(cnt_data);
         s.count_staging.unmap();
 
-        let keep = total_nz.min(MAX_SPARSE) as usize;
+        if total_nz > MAX_SPARSE {
+            return Err(GpuBackendError::ReadbackError(format!(
+                "luma sparse GPU output overflowed: total_nz={total_nz} > cap={MAX_SPARSE}"
+            )));
+        }
+        let keep = total_nz as usize;
         let entries = read_sparse_prefix(
             &self.device,
             &self.queue,
@@ -2547,7 +2552,12 @@ impl WgpuContext {
         drop(cnt_data);
         s.count_staging.unmap();
 
-        let keep = total_nz.min(MAX_SPARSE) as usize;
+        if total_nz > MAX_SPARSE {
+            return Err(GpuBackendError::ReadbackError(format!(
+                "luma sparse GPU output overflowed: total_nz={total_nz} > cap={MAX_SPARSE}"
+            )));
+        }
+        let keep = total_nz as usize;
         let entries = read_sparse_prefix(
             &self.device,
             &self.queue,
@@ -3674,6 +3684,13 @@ impl WgpuContext {
             )));
         }
         validate_chroma_inputs(cur_u, cur_v, uv_w, uv_h, uv_stride, blocks_x)?;
+        let uv_blocks_y = uv_h / 8;
+        if uv_blocks_y * 2 > blocks_y {
+            return Err(GpuBackendError::InvalidDimensions(format!(
+                "chroma blocks_y*2 ({}) exceeds luma_blocks_y ({blocks_y})",
+                uv_blocks_y * 2
+            )));
+        }
 
         let ls_check = self.full_scratch.as_ref().ok_or_else(|| {
             GpuBackendError::DeviceError("call run_full_vram_me_and_subpel first".into())
@@ -3841,7 +3858,12 @@ impl WgpuContext {
             )));
         }
 
-        let luma_keep = luma_nz.min(MAX_SPARSE) as usize;
+        if luma_nz > MAX_SPARSE {
+            return Err(GpuBackendError::ReadbackError(format!(
+                "luma sparse GPU output overflowed: total_nz={luma_nz} > cap={MAX_SPARSE}"
+            )));
+        }
+        let luma_keep = luma_nz as usize;
         let chroma_keep = chroma_nz as usize;
         let mut luma_entries = Vec::with_capacity(luma_keep);
         let mut u_entries = Vec::new();
