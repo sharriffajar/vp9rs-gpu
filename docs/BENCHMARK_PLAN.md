@@ -93,6 +93,13 @@ Commits: `vp9rs` `91f23c7`, `vp9rs-gpu` `0d7f38e`. Build: 0 errors, 0 warnings.
 
 Process footprint (default non-`--stream` mode, includes 30-frame preload + CPU ref + `V9CB` contract + Vulkan): wall time `136.28 s`, `PeakWorkingSet64 = 1,606.18 MiB`.
 
+## Verified `vp9rs-gpu v0.2.0` + `vp9rs-core v0.3.2` (`Tesla T4`, Vulkan)
+
+| Benchmark / Check | Result |
+| --- | --- |
+| `gpu_smoke` (`11/11` parity checks) | All `OK` (`sparse_pingpong=0.67 ms / 1492.8 fps`, `full_vram=1.27 ms / 787.8 fps`, `lf_apply_horiz8=1.04 ms / 959.1 fps`, `lf_apply_2d=1.12 ms / 891.0 fps`, `subpel_me=4.95 ms / 202.1 fps`) |
+| `gpu_webm_e2e` (20f `1920x1080`, `q=96`, full-color) | `direct_gpu=1,077,078 B`, `packed_v9cb=1,004,510 B` (`-6.2%` vs `0.3.0`), `ff_err=0 vpx_err=0` |
+
 ## GPU Validation Strategy (Colab CLI)
 
 Real GPU tests run on **Colab CLI** (Vulkan/WebGPU backend via `wgpu`) to avoid blocking on headless CPU-only hosts:

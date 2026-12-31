@@ -37,14 +37,15 @@ cargo +stable-x86_64-pc-windows-gnu run --release --features gpu --example gpu_s
 
 ## Documentation
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): hybrid GPU/CPU pipeline, `vp9rs-core v0.2.1` handoff contracts, and compute pass breakdown.
-- [docs/BENCHMARK_PLAN.md](docs/BENCHMARK_PLAN.md): locked `vp9rs v0.2.1` CPU peak baseline (`1080p`, 12 CPU & 4 CPU) and real-GPU validation plan using Colab CLI.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): hybrid GPU/CPU pipeline, `vp9rs-core v0.3.2` handoff contracts, and compute pass breakdown.
+- [docs/BENCHMARK_PLAN.md](docs/BENCHMARK_PLAN.md): historical `v0.2.1`/`v0.2.3` baselines plus verified `vp9rs-gpu v0.2.0` + `vp9rs-core v0.3.2` Tesla T4 results.
 
 ## Real-GPU Status (`Tesla T4`, Vulkan, pure WGSL, `#![forbid(unsafe_code)]`)
 
-Verified on Google Colab `Tesla T4` (driver `580.82.07`, `wgpu 24`):
+Verified on Google Colab `Tesla T4` (driver `580.82.07`, `wgpu 24`, latest run: `vp9rs-gpu v0.2.0` + `vp9rs-core v0.3.2`):
 
-- **10/10 bit-exact parity checks `OK`** against `vp9rs-core v0.2.1` (`me_sad.wgsl`, `subpel_me.wgsl`, `tx8x8_quant.wgsl`, `idct8x8_add.wgsl`, `loopfilter_mask.wgsl`, `loopfilter_apply.wgsl`, `loopfilter_apply_vert.wgsl` 2D `vert->horiz`, fused VRAM-resident dense, fused VRAM ping-pong sparse, and full VRAM-resident `ME + res + FDCT + quant + sparse + IDCT recon`).
+- **11/11 bit-exact parity checks `OK`** (`me_sad.wgsl`, `subpel_me.wgsl`, `tx8x8_quant.wgsl`, `idct8x8_add.wgsl`, `loopfilter_mask.wgsl`, `loopfilter_apply.wgsl`, `loopfilter_apply_vert.wgsl` 2D `vert->horiz`, fused VRAM-resident dense, fused VRAM ping-pong sparse, and full VRAM-resident `ME + res + FDCT + quant + sparse + IDCT recon`). Latest `gpu_smoke` highlights: `sparse_pingpong_1080p=0.67ms (1492.8 fps)`, `full_vram_me_tx_idct_1080p=1.27ms (787.8 fps)`, `lf_apply_horiz8_1080p=1.04ms (959.1 fps)`, `lf_apply_2d_1080p=1.12ms (891.0 fps)`, `subpel_me_1080p=4.95ms (202.1 fps)`.
+- **Historical `vp9rs-core v0.2.1` detailed measurements below:**
 - **Pass 2b `subpel_me.wgsl` (8-tap `EIGHTTAP_REGULAR`, half-pel -> quarter-pel, `1080p`):** **`7.83 ms/frame` (`127.7 fps`)**, **`1,024/1,024`** blocks bit-exact vs `vp9rs_core::me::refine_subpel_8tap`.
 - **Full fused VRAM-resident `1080p` (`ME + res + FDCT8x8 + quant + sparse + IDCT8x8 recon`):** **`3.58 ms/frame` (`279.3 fps`)**.
 - **Pass 5c full 2D `filter8` deblocking (`loopfilter_apply_vert.wgsl` -> `loopfilter_apply.wgsl`, single submit, `1080p`):** **`3.08 ms/frame` (`324.5 fps`)**, **`65,536/65,536`** pixels bit-exact.

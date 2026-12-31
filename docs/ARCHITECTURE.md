@@ -1,6 +1,6 @@
 # vp9rs-gpu Architecture
 
-Hybrid GPU + CPU VP9 Profile 0 encoder built on `wgpu` compute shaders and `vp9rs-core` (`v0.2.1`, pure safe Rust, zero external dependencies).
+Hybrid GPU + CPU VP9 Profile 0 encoder built on `wgpu` compute shaders and `vp9rs-core` (`v0.3.2`, pure safe Rust, zero external dependencies).
 
 ## Dataflow Overview
 
@@ -29,7 +29,7 @@ Hybrid GPU + CPU VP9 Profile 0 encoder built on `wgpu` compute shaders and `vp9r
 [WebM / IVF Bitstream]        -> optional Alpha side-stream (AlphaMode = 1)
 ```
 
-## Contract Boundary (`vp9rs-core v0.2.1`)
+## Contract Boundary (`vp9rs-core v0.3.2`)
 
 All binary layouts are locked in `vp9rs_core::backend` and tested for byte-identical roundtrips:
 
