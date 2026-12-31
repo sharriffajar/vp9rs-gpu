@@ -824,9 +824,9 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vp9rs-core"
-version = "0.3.1"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "039c32c65cc904b232b8c2818b9b04dd901f0ead9c2b2d37763903951ef93781"
+checksum = "29a5e4421e9c1754e6a3520efda91460c02cfdabd61e6ca767acea91cc52184f"
 
 [[package]]
 name = "vp9rs-gpu"
