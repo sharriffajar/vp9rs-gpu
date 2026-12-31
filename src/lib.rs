@@ -463,7 +463,7 @@ pub fn cpu_reference_me_grid(
     let s = stride as usize;
     let max_x = width as i32 - 8;
     let max_y = height as i32 - 8;
-    let r = cfg.search_range.max(0);
+    let r = cfg.search_range.clamp(0, 128) & !1;
     let mut out = Vec::with_capacity(bx_count * by_count);
 
     let sad_8x8 = |x0: usize, y0: usize, rx0: usize, ry0: usize| -> u32 {

@@ -429,6 +429,9 @@ impl WgpuContext {
             )
             .await
             .map_err(|e| GpuBackendError::DeviceError(e.to_string()))?;
+        device.on_uncaptured_error(Box::new(|err| {
+            eprintln!("vp9rs-gpu uncaptured wgpu error: {err}");
+        }));
 
         // Pass 2: ME SAD
         let me_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
