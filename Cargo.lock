@@ -830,7 +830,7 @@ checksum = "6bd93903d7a1ee5a5bae8e4f3596437dc25823ebf488dbfc7a64ec41be3297b8"
 
 [[package]]
 name = "vp9rs-gpu"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "pollster",
  "vp9rs-core",
